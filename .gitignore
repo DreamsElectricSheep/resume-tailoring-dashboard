@@ -1,0 +1,22 @@
+.env
+__pycache__/
+*.pyc
+test_output.docx
+vanilla_test.docx
+
+# Real personal resume data -- see personal_data.example.py for the template
+personal_data.py
+
+# Living-document store -- accumulates real personal facts over time
+learned_facts.json
+
+# Virtual environment -- never committed, rebuild via requirements.txt
+venv/
+
+# Local-machine deployment scripts -- hardcode this machine's absolute path,
+# no value to anyone else cloning the repo
+watchdog.ps1
+watchdog_launcher.vbs
+
+# Claude Code session-local config, not part of the app
+.claude/

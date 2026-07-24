@@ -1,0 +1,133 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{{ company }} - {{ role_title }} - Edit</title>
+  <style>
+    body { font-family: -apple-system, Segoe UI, Arial, sans-serif; max-width: 820px; margin: 40px auto; color: #1a1a1a; background: #fafafa; padding: 0 20px 60px; }
+    h1 { font-size: 1.5rem; margin-bottom: 2px; }
+    .subtitle { color: #666; margin-bottom: 20px; }
+    .card { background: white; border: 1px solid #e2e2e2; border-radius: 10px; padding: 20px 24px; margin-bottom: 18px; }
+    .saved-banner { background: #e8f5e9; border: 1px solid #a5d6a7; color: #1a5e20; padding: 10px 16px; border-radius: 6px; margin-bottom: 18px; font-size: 0.9rem; }
+    .notes-banner { background: #fff8e1; border: 1px solid #f0d878; color: #7a5c00; padding: 10px 16px; border-radius: 6px; margin-bottom: 18px; font-size: 0.88rem; }
+    .learned-banner { background: #e8f5e9; border: 1px solid #a5d6a7; color: #1a5e20; padding: 10px 16px; border-radius: 6px; margin-bottom: 18px; font-size: 0.88rem; }
+    .learned-banner ul { margin: 6px 0 0 18px; padding: 0; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; font-size: 0.9rem; }
+    .employer-block { margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid #f0f0f0; }
+    .employer-block:last-child { border-bottom: none; padding-bottom: 0; margin-bottom: 0; }
+    .employer-row { display: flex; gap: 10px; margin-bottom: 8px; }
+    .employer-row input[name^="employer_"] { flex: 2; }
+    .employer-row input[name^="dates_"] { flex: 1; }
+    input[type=text], textarea { width: 100%; padding: 9px 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 0.88rem; box-sizing: border-box; font-family: inherit; }
+    textarea { resize: vertical; }
+    textarea.summary { min-height: 80px; }
+    textarea.bullets { min-height: 90px; }
+    textarea.skills { min-height: 110px; }
+    textarea.education { min-height: 130px; }
+    textarea.interests { min-height: 90px; }
+    .hint { font-size: 0.76rem; color: #888; margin-top: 4px; margin-bottom: 12px; }
+    .contact-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .contact-grid > div { margin-bottom: 8px; }
+    .contact-grid label { font-size: 0.8rem; margin-bottom: 3px; }
+    .actions { display: flex; gap: 12px; margin-top: 20px; align-items: center; flex-wrap: wrap; }
+    button, .download-btn { padding: 12px 22px; border: none; border-radius: 6px; font-weight: 600; font-size: 0.95rem; cursor: pointer; text-decoration: none; display: inline-block; }
+    .save-btn { background: #1a1a1a; color: white; }
+    .save-btn:hover { background: #333; }
+    .download-btn { background: #eef2ff; color: #1a1a1a; border: 1px solid #c7d2fe; }
+    .download-btn:hover { background: #dde3ff; }
+    .filepath { font-size: 0.78rem; color: #888; margin-top: 10px; word-break: break-all; }
+    .back-link { display: inline-block; margin-top: 24px; color: #555; }
+    h2 { font-size: 1.05rem; margin-top: 0; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <h1>{{ company }}{% if team %} - {{ team }}{% endif %}</h1>
+  <div class="subtitle">{{ role_title }} - edit anything below, then Generate PDF</div>
+
+  {% if just_saved %}
+    <div class="saved-banner">✓ Saved - {{ resume_filename }} has been rebuilt from what's below.</div>
+  {% endif %}
+  {% if learned_facts_saved %}
+    <div class="learned-banner">
+      ✓ Learned and saved to your master resume for every future application:
+      <ul>
+        {% for f in learned_facts_saved %}<li>({{ f.category }}) {{ f.text }}</li>{% endfor %}
+      </ul>
+    </div>
+  {% endif %}
+  {% if instruction_notes %}
+    <div class="notes-banner">⚠ Couldn't act on part of your instructions: {{ instruction_notes }}</div>
+  {% endif %}
+
+  <form method="POST" action="/generate-pdf">
+    <input type="hidden" name="company" value="{{ company }}">
+    <input type="hidden" name="team" value="{{ team or '' }}">
+    <input type="hidden" name="role_title" value="{{ role_title }}">
+
+    <div class="card">
+      <h2>Contact</h2>
+      <div class="contact-grid">
+        <div><label>Name</label><input type="text" name="contact_name" value="{{ contact.name }}"></div>
+        <div><label>Location</label><input type="text" name="contact_location" value="{{ contact.location }}"></div>
+        <div><label>Phone</label><input type="text" name="contact_phone" value="{{ contact.phone }}"></div>
+        <div><label>Email</label><input type="text" name="contact_email" value="{{ contact.email }}"></div>
+        <div><label>LinkedIn</label><input type="text" name="contact_linkedin" value="{{ contact.linkedin }}"></div>
+        <div><label>GitHub</label><input type="text" name="contact_github" value="{{ contact.github }}"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Professional Summary</h2>
+      <textarea class="summary" name="summary">{{ summary }}</textarea>
+    </div>
+
+    <div class="card">
+      <h2>Professional Experience</h2>
+      {% for job in experience %}
+        <div class="employer-block">
+          <div class="employer-row">
+            <input type="text" name="employer_{{ loop.index0 }}" value="{{ job.employer }}" placeholder="Employer">
+            <input type="text" name="dates_{{ loop.index0 }}" value="{{ job.dates }}" placeholder="Dates">
+          </div>
+          <input type="text" name="title_{{ loop.index0 }}" value="{{ job.title }}" placeholder="Job title" style="margin-bottom: 8px;">
+          <textarea class="bullets" name="bullets_{{ loop.index0 }}">{{ job.bullets | join('\n') }}</textarea>
+          <input type="hidden" name="orig_bullets_{{ loop.index0 }}" value="{{ job.bullets | join('\n') }}">
+          <div class="hint">One bullet per line, format "Label: description."</div>
+        </div>
+      {% endfor %}
+    </div>
+
+    <div class="card">
+      <h2>Skills</h2>
+      <textarea class="skills" name="skills">{{ skills | join('\n') }}</textarea>
+      <input type="hidden" name="orig_skills" value="{{ skills | join('\n') }}">
+      <div class="hint">One labeled grouping per line, format "Label: comma, separated, items."</div>
+    </div>
+
+    <div class="card">
+      <h2>Education &amp; Certifications</h2>
+      <textarea class="education" name="education">{{ education | join('\n') }}</textarea>
+      <input type="hidden" name="orig_education" value="{{ education | join('\n') }}">
+      <div class="hint">One entry per line.</div>
+    </div>
+
+    <div class="card">
+      <h2>Interests</h2>
+      <label>Section title</label>
+      <input type="text" name="interests_title" value="{{ interests_title }}" style="margin-bottom: 10px;">
+      <textarea class="interests" name="interests">{{ interests | join('\n') }}</textarea>
+      <div class="hint">One entry per line, format "Label: description."</div>
+    </div>
+
+    <div class="actions">
+      <button type="submit" class="save-btn">Generate PDF</button>
+      {% if resume_path %}
+        <a class="download-btn" href="/download?path={{ resume_path | urlencode }}">Download {{ resume_filename }}</a>
+      {% endif %}
+    </div>
+    {% if out_dir %}<div class="filepath">Saved to: {{ out_dir }}</div>{% endif %}
+  </form>
+
+  <a class="back-link" href="/">&larr; Draft another</a>
+</body>
+</html>

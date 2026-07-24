@@ -1,0 +1,387 @@
+"""
+Job Application Dashboard -- a personal tool for tailoring resumes to specific job postings.
+
+Three-stage pipeline, split deliberately to avoid spending generation tokens
+on postings that turn out not to be worth pursuing, and to let every section
+of the resume be reviewed/edited before anything is written to disk:
+
+  1. /analyze      -- fetch/parse job posting, extract fields, research the
+                       team, score fit + honest gaps. NO resume content is
+                       drafted here.
+  2. /generate      -- only reached if the user reviews the gaps and clicks
+                       "Generate Document" -- drafts the tailored summary/
+                       bullets/skills and shows the ENTIRE resume (contact
+                       info, every employer's title/dates/bullets, skills,
+                       education, interests) as editable fields. Nothing is
+                       saved to disk yet.
+  3. /generate-pdf  -- builds the PDF from whatever is currently in the form
+                       (edited or not) and saves it into
+                       Resume/<year>/<Company>/<Role>/<Name> Resume <year>.pdf.
+                       Re-clickable after further edits -- overwrites the
+                       same file each time.
+
+Autonomy boundary: this drafts and scores. It never submits an application
+anywhere -- every output is a file on disk for a human to review, edit, and
+send themselves.
+"""
+
+import json
+import os
+import re
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from flask import Flask, render_template, request, send_file
+
+from resume_loader import (
+    load_master_resume, load_style_references, RESUME_ROOT, EMPLOYMENT_META,
+    CONTACT, INTERESTS, INTERESTS_SECTION_TITLE,
+    get_master_skills, get_education_certifications, get_master_bullets_by_employer,
+    save_learned_facts,
+)
+from job_fetcher import fetch_job_posting
+from web_research import gather_team_research_snippets
+from gemini_client import extract_job_posting, research_team_brief, score_fit, draft_resume_content
+from pdf_builder import build_resume_pdf
+
+app = Flask(__name__)
+
+CURRENT_YEAR = str(datetime.now().year)
+# role_key (not "employer") is used wherever a unique per-role identifier is
+# needed -- two EMPLOYMENT_META entries share the "THE HOME DEPOT" employer
+# name (an earlier stint before a ~2-year gap and a promotion), so the plain
+# employer name can't double as a dict/JSON key without the two colliding.
+ROLE_KEYS = [m["role_key"] for m in EMPLOYMENT_META]
+
+
+def _safe_folder_name(name: str) -> str:
+    name = (name or "Unknown").strip()
+    name = re.sub(r'[<>:"/\\|?*]', "", name)
+    return name[:80] or "Unknown"
+
+
+def _out_dir_for(company: str, role_title: str) -> Path:
+    return RESUME_ROOT / CURRENT_YEAR / _safe_folder_name(company) / _safe_folder_name(role_title)
+
+
+def _resume_filename() -> str:
+    """'JANE DOE, PMP' -> 'Jane Doe Resume 2026.pdf'"""
+    clean = CONTACT["name"].split(",")[0].strip()
+    clean = " ".join(w.capitalize() for w in clean.split())
+    return f"{clean} Resume {CURRENT_YEAR}.pdf"
+
+
+@app.route("/", methods=["GET"])
+def index():
+    return render_template("index.html")
+
+
+@app.route("/analyze", methods=["POST"])
+def analyze():
+    job_url = request.form.get("job_url", "").strip()
+    pasted_text = request.form.get("job_text", "").strip()
+
+    posting_text = ""
+
+    if pasted_text:
+        posting_text = pasted_text
+    elif job_url:
+        result = fetch_job_posting(job_url)
+        if result.ok:
+            posting_text = result.text
+        else:
+            return render_template(
+                "index.html",
+                fetch_failed=True,
+                fetch_reason=result.reason,
+                job_url=job_url,
+            )
+    else:
+        return render_template("index.html", error="Paste a job URL or the job description text.")
+
+    try:
+        # 1. Structured extraction -- facts only
+        job_fields = extract_job_posting(posting_text)
+        company = job_fields.get("company") or "Unknown Company"
+        team = job_fields.get("team")
+        role_title = job_fields.get("role_title") or "Unknown Role"
+
+        # 2. Team/company research (keyless web search -> Gemini synthesis)
+        snippets = gather_team_research_snippets(company, team)
+        if snippets:
+            brief = research_team_brief(company, team, snippets)
+        else:
+            brief = (
+                "No usable search results came back for this company/team -- proceeding "
+                "without a research brief."
+            )
+
+        # 3. Fit score + honest gaps ONLY -- no resume drafting yet. This is the
+        # token-saving split: the expensive drafting call only fires if the user
+        # reviews this and clicks "Generate Document".
+        master_resume = load_master_resume()
+        result = score_fit(master_resume, job_fields, get_master_skills(), ROLE_KEYS, brief)
+        fit = result["fit_score"]
+
+        carry_state = json.dumps({
+            "job_fields": job_fields,
+            "research_brief": brief,
+            "posting_text": posting_text,
+        })
+
+        return render_template(
+            "review.html",
+            company=company,
+            team=team,
+            role_title=role_title,
+            job_fields=job_fields,
+            brief=brief,
+            fit=fit,
+            carry_state=carry_state,
+        )
+
+    except Exception as e:
+        return render_template(
+            "index.html",
+            error=f"Something broke mid-pipeline: {e}",
+            error_detail=traceback.format_exc(),
+        )
+
+
+@app.route("/generate", methods=["POST"])
+def generate():
+    """Drafts summary/bullets/skills, then hands back the ENTIRE resume as
+    editable fields. Nothing is written to disk at this stage."""
+    try:
+        carried = json.loads(request.form.get("carry_state", "{}"))
+        job_fields = carried["job_fields"]
+        brief = carried["research_brief"]
+        company = job_fields.get("company") or "Unknown Company"
+        role_title = job_fields.get("role_title") or "Unknown Role"
+
+        # Notes can now be left inline under each section (gaps, research brief,
+        # extracted fields) as well as the general catch-all at the bottom --
+        # combine them into one instructions block with clear labels so the
+        # model knows which part of the review each note is reacting to.
+        instruction_parts = []
+        notes_gaps = request.form.get("notes_gaps", "").strip()
+        notes_brief = request.form.get("notes_brief", "").strip()
+        notes_fields = request.form.get("notes_fields", "").strip()
+        general_instructions = request.form.get("user_instructions", "").strip()
+        if notes_gaps:
+            instruction_parts.append(f"Regarding the fit score / honest gaps: {notes_gaps}")
+        if notes_brief:
+            instruction_parts.append(f"Regarding the team research brief: {notes_brief}")
+        if notes_fields:
+            instruction_parts.append(f"Regarding the extracted job posting fields: {notes_fields}")
+        if general_instructions:
+            instruction_parts.append(general_instructions)
+        user_instructions = "\n".join(instruction_parts)
+
+        master_resume = load_master_resume()  # already includes any previously-learned facts
+        style_examples = load_style_references()
+        master_skills = get_master_skills()
+        master_bullets_fallback = get_master_bullets_by_employer()
+        tailored = draft_resume_content(master_resume, style_examples, job_fields, brief, ROLE_KEYS, master_skills, user_instructions)
+
+        # New facts the candidate asserted via instructions this round -- trusted
+        # (the human supplied them, the model didn't invent them), so persist
+        # them to the living-document store for every future application.
+        new_facts = tailored.get("new_facts_to_save") or []
+        learned_facts_saved = save_learned_facts(new_facts, company, role_title)
+
+        # Safety net for the completeness rule: pad any employer below the
+        # 4-bullet floor using its real fallback bullets. Critically, the
+        # floor for THIS padding step is capped at how many distinct real
+        # facts the fallback list even has for that employer -- if Gemini
+        # already wrote as many bullets as the fallback contains (just in its
+        # own words), padding further would add a fact that's already covered
+        # under different phrasing, not a genuinely new one (this is exactly
+        # what happened with Goldman Sachs: fallback has 3 real facts, Gemini
+        # wrote 3 bullets covering those same 3 facts, so a naive "always pad
+        # to 4" step appended fallback fact #1 again as a near-verbatim
+        # duplicate of Gemini's own bullet 1). Prefix-matching dedup isn't
+        # reliable enough to catch a reworded duplicate, so instead: don't
+        # pad past the fallback's own bullet count at all.
+        MIN_BULLETS_PER_EMPLOYER = 4
+        bullets = tailored.setdefault("experience_bullets", {})
+        for role_key in ROLE_KEYS:
+            current = bullets.get(role_key) or []
+            fallback_bullets = master_bullets_fallback.get(role_key, [])
+            target = min(MIN_BULLETS_PER_EMPLOYER, len(fallback_bullets)) if fallback_bullets else MIN_BULLETS_PER_EMPLOYER
+            if len(current) < target:
+                existing_starts = {b[:40] for b in current}
+                for fallback_bullet in fallback_bullets:
+                    if len(current) >= target:
+                        break
+                    if fallback_bullet[:40] not in existing_starts:
+                        current.append(fallback_bullet)
+                        existing_starts.add(fallback_bullet[:40])
+            bullets[role_key] = current
+        skills = tailored.get("skills_section") or master_skills[:3]
+
+        experience = [
+            {
+                "employer": meta["employer"],
+                "title": meta["title"],
+                "dates": meta["dates"],
+                "bullets": bullets.get(meta["role_key"], []),
+            }
+            for meta in EMPLOYMENT_META
+        ]
+
+        # Education isn't part of Gemini's drafted output -- it's rendered
+        # directly -- so a newly-learned certification fact needs folding in
+        # here explicitly for THIS draft too, not just future ones.
+        education = get_education_certifications()
+        for f in learned_facts_saved:
+            if f["category"] in ("certification", "education") and f["text"] not in education:
+                education.append(f["text"])
+
+        return render_template(
+            "edit.html",
+            company=company,
+            team=job_fields.get("team"),
+            role_title=role_title,
+            contact=CONTACT,
+            summary=tailored.get("tailored_summary", ""),
+            experience=experience,
+            skills=skills,
+            education=education,
+            interests_title=INTERESTS_SECTION_TITLE,
+            interests=INTERESTS,
+            instruction_notes=tailored.get("instruction_notes", ""),
+            learned_facts_saved=learned_facts_saved,
+        )
+
+    except Exception as e:
+        return render_template(
+            "index.html",
+            error=f"Something broke while generating the document: {e}",
+            error_detail=traceback.format_exc(),
+        )
+
+
+@app.route("/generate-pdf", methods=["POST"])
+def generate_pdf():
+    """Builds the PDF from the CURRENT form contents (edited or not) and
+    saves/overwrites it in Resume/<year>/<Company>/<Role>/. Re-clickable."""
+    try:
+        company = request.form.get("company", "Unknown Company")
+        team = request.form.get("team", "") or None
+        role_title = request.form.get("role_title", "Unknown Role")
+
+        state = {
+            "contact": {
+                "name": request.form.get("contact_name", CONTACT["name"]),
+                "location": request.form.get("contact_location", CONTACT["location"]),
+                "phone": request.form.get("contact_phone", CONTACT["phone"]),
+                "email": request.form.get("contact_email", CONTACT["email"]),
+                "linkedin": request.form.get("contact_linkedin", CONTACT["linkedin"]),
+                "github": request.form.get("contact_github", CONTACT["github"]),
+            },
+            "summary": request.form.get("summary", "").strip(),
+            "experience": [],
+            "skills": [l.strip() for l in request.form.get("skills", "").split("\n") if l.strip()],
+            "education": [l.strip() for l in request.form.get("education", "").split("\n") if l.strip()],
+            "interests_title": request.form.get("interests_title", INTERESTS_SECTION_TITLE),
+            "interests": [l.strip() for l in request.form.get("interests", "").split("\n") if l.strip()],
+        }
+        for i in range(len(EMPLOYMENT_META)):
+            state["experience"].append({
+                "employer": request.form.get(f"employer_{i}", ""),
+                "title": request.form.get(f"title_{i}", ""),
+                "dates": request.form.get(f"dates_{i}", ""),
+                "bullets": [l.strip() for l in request.form.get(f"bullets_{i}", "").split("\n") if l.strip()],
+            })
+
+        # Learn from direct manual edits, not just typed instructions: diff
+        # what was ORIGINALLY drafted (carried in hidden orig_* fields) against
+        # what's actually being submitted now. Anything the candidate typed
+        # that wasn't in the original draft is trusted the same way an
+        # explicit instruction is -- it's the human's own final text, not the
+        # model inventing anything. Only ADDITIONS are captured; a removed
+        # line isn't treated as "this fact is wrong, purge it forever" since
+        # dropping something from one specific application is just as often
+        # a relevance call for that posting, not a correction -- only new
+        # lines get persisted, and only after final Generate PDF, not after
+        # every keystroke.
+        def _new_lines(orig_field: str, final_lines: list[str]) -> list[str]:
+            orig_set = {l.strip() for l in request.form.get(orig_field, "").split("\n") if l.strip()}
+            seen = set()
+            out = []
+            for line in final_lines:
+                if line not in orig_set and line not in seen:
+                    out.append(line)
+                    seen.add(line)
+            return out
+
+        edit_facts = []
+        for i, meta in enumerate(EMPLOYMENT_META):
+            for text in _new_lines(f"orig_bullets_{i}", state["experience"][i]["bullets"]):
+                edit_facts.append({"category": "bullet", "employer": meta["role_key"], "text": text})
+        for text in _new_lines("orig_skills", state["skills"]):
+            edit_facts.append({"category": "skill", "employer": None, "text": text})
+        for text in _new_lines("orig_education", state["education"]):
+            edit_facts.append({"category": "certification", "employer": None, "text": text})
+        learned_facts_saved = save_learned_facts(edit_facts, company, role_title)
+
+        out_dir = _out_dir_for(company, role_title)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        resume_filename = _resume_filename()
+        resume_path = out_dir / resume_filename
+        build_resume_pdf(state, resume_path)
+
+        return render_template(
+            "edit.html",
+            company=company,
+            team=team,
+            role_title=role_title,
+            contact=state["contact"],
+            summary=state["summary"],
+            experience=state["experience"],
+            skills=state["skills"],
+            education=state["education"],
+            interests_title=state["interests_title"],
+            interests=state["interests"],
+            resume_path=str(resume_path),
+            resume_filename=resume_filename,
+            out_dir=str(out_dir),
+            just_saved=True,
+            learned_facts_saved=learned_facts_saved,
+        )
+
+    except Exception as e:
+        return render_template(
+            "index.html",
+            error=f"Something broke while generating the PDF: {e}",
+            error_detail=traceback.format_exc(),
+        )
+
+
+@app.route("/download")
+def download():
+    path = request.args.get("path", "")
+    p = Path(path)
+    # Only allow downloading files that actually live under the resume root --
+    # this is a local single-user tool, but no reason to accept an arbitrary path.
+    if not p.exists() or RESUME_ROOT.resolve() not in p.resolve().parents:
+        return "Not found or not permitted.", 404
+    return send_file(str(p), as_attachment=True)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5010))
+    # debug=False for the persistent scheduled-task deployment: debug mode
+    # spawns a parent/child process pair for auto-reload (confusing for
+    # process management -- kill/restart cycles) and exposes the interactive
+    # Werkzeug debugger, which allows arbitrary code execution from a
+    # browser -- fine while actively developing, not appropriate for a
+    # standing background service. Set FLASK_DEBUG=1 in .env to re-enable
+    # auto-reload during active development.
+    debug_mode = os.environ.get("FLASK_DEBUG", "0") == "1"
+    app.run(host="127.0.0.1", port=port, debug=debug_mode)

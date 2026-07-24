@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Job Application Dashboard</title>
+  <style>
+    body { font-family: -apple-system, Segoe UI, Arial, sans-serif; max-width: 720px; margin: 60px auto; color: #1a1a1a; background: #fafafa; }
+    h1 { font-size: 1.4rem; margin-bottom: 4px; }
+    .subtitle { color: #666; margin-bottom: 32px; font-size: 0.95rem; }
+    label { display: block; font-weight: 600; margin-top: 20px; margin-bottom: 6px; font-size: 0.9rem; }
+    input[type=text], textarea { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 0.95rem; box-sizing: border-box; font-family: inherit; }
+    textarea { min-height: 200px; resize: vertical; }
+    button { margin-top: 24px; padding: 12px 24px; background: #1a1a1a; color: white; border: none; border-radius: 6px; font-size: 0.95rem; cursor: pointer; }
+    button:hover { background: #333; }
+    .error { background: #fdecea; border: 1px solid #f5c2c0; color: #8a2b25; padding: 12px 16px; border-radius: 6px; margin-bottom: 16px; }
+    .fetch-fail { background: #fff8e1; border: 1px solid #ffe082; color: #6d5300; padding: 12px 16px; border-radius: 6px; margin-bottom: 16px; font-size: 0.9rem; }
+    details { margin-top: 8px; font-size: 0.8rem; }
+    .divider { text-align: center; color: #999; margin: 20px 0; font-size: 0.85rem; }
+    .note { margin-top: 28px; padding: 14px 16px; background: #eef2ff; border-radius: 6px; font-size: 0.85rem; color: #333; }
+  </style>
+</head>
+<body>
+  <h1>Job Application Dashboard</h1>
+  <div class="subtitle">Paste a job link &rarr; get a fit score, honest gaps, and a team research brief first. Drafting the actual resume is a separate step you trigger only if it's worth pursuing.</div>
+
+  {% if error %}
+    <div class="error">{{ error }}
+      {% if error_detail %}<details><summary>Details</summary><pre>{{ error_detail }}</pre></details>{% endif %}
+    </div>
+  {% endif %}
+
+  {% if fetch_failed %}
+    <div class="fetch-fail">
+      Couldn&rsquo;t pull usable text from that URL: {{ fetch_reason }}<br>
+      Paste the job description text below instead.
+    </div>
+  {% endif %}
+
+  <form method="POST" action="/analyze">
+    <label>Job posting URL</label>
+    <input type="text" name="job_url" placeholder="https://boards.greenhouse.io/..." value="{{ job_url or '' }}">
+
+    <div class="divider">&mdash; or &mdash;</div>
+
+    <label>Paste the job description directly</label>
+    <textarea name="job_text" placeholder="Paste the full job posting text here if the URL doesn't fetch cleanly (LinkedIn, JS-rendered pages, etc.)"></textarea>
+
+    <button type="submit">Check Fit &amp; Gaps</button>
+  </form>
+
+  <div class="note">
+    <strong>How this works:</strong> this first step only scores fit and surfaces honest gaps
+    &mdash; it doesn't draft any resume content, to save tokens on postings that turn out not to
+    be worth pursuing. Once you review the gaps, a "Generate Document" button drafts the actual
+    resume, fact-constrained to your master resume, and you can edit any section right in the
+    browser before it's saved. Nothing here submits an application anywhere &mdash; you review
+    and send it yourself.
+  </div>
+</body>
+</html>
