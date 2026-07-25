@@ -319,6 +319,19 @@ BULLET FORMAT: each bullet is a single string in the form "Short Label: descript
 accomplishment. Example: "Threat Actor Identification: Led investigations into..." This matches
 the candidate's established resume style -- always use it, don't return bare sentences.
 
+BULLET NARRATIVE STRUCTURE: within the description, write a compact Problem -> Action -> Result
+narrative rather than a flat action-only statement -- (1) the problem, gap, or situation that made
+the work necessary, (2) the specific action the candidate took, (3) the tangible result or impact,
+stated as a real number whenever the master resume (or an explicit candidate instruction) contains
+one: a dollar figure, percentage, ranking, count, time saved, or similar. If an achievement in the
+master resume already carries a number, that number MUST survive into the bullet's result clause --
+never drop it during rewriting. If a real achievement genuinely has no attached figure, state the
+qualitative result instead of fabricating a number -- the anti-fabrication rule above applies to
+metrics exactly as it does to skills and employers. Don't force all three beats into every clause if
+the underlying fact doesn't support it (e.g. a one-line achievement with no clear "problem" framing
+in the source material shouldn't get an invented problem statement) -- but default to this structure
+whenever the master resume's phrasing supports it. Keep each bullet to one, at most two, sentences.
+
 SKILLS SELECTION: the candidate's full skill inventory is below. Select and group ONLY what's
 relevant to THIS posting -- typically 2-4 labeled groupings, not all of them. An FBI-specific
 methodology (e.g. BAU frameworks, TRAP-18) has no place on a posting that has nothing to do with

@@ -20,7 +20,7 @@ from reportlab.lib.colors import black
 from reportlab.lib.units import inch
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable, PageBreak
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable, KeepTogether
 
 _FONTS_DIR = Path(r"C:\Windows\Fonts")
 _FONT_REGISTERED = False
@@ -63,25 +63,25 @@ def build_resume_pdf(state: dict, output_path: Path):
     _ensure_fonts()
 
     styles = {
-        "name": ParagraphStyle("name", fontName="Calibri-Bold", fontSize=13,
+        "name": ParagraphStyle("name", fontName="Calibri-Bold", fontSize=15,
                                 alignment=TA_CENTER, spaceAfter=2, textColor=black),
-        "contact": ParagraphStyle("contact", fontName="Calibri", fontSize=9,
+        "contact": ParagraphStyle("contact", fontName="Calibri", fontSize=10,
                                    alignment=TA_CENTER, spaceAfter=1, textColor=black),
-        "section": ParagraphStyle("section", fontName="Calibri-Bold", fontSize=11,
-                                   alignment=TA_CENTER, spaceBefore=10, spaceAfter=2,
+        "section": ParagraphStyle("section", fontName="Calibri-Bold", fontSize=12.5,
+                                   alignment=TA_CENTER, spaceBefore=6, spaceAfter=2,
                                    textColor=black),
-        "summary": ParagraphStyle("summary", fontName="Calibri", fontSize=9,
-                                   alignment=TA_LEFT, spaceBefore=4, spaceAfter=4,
-                                   leading=12),
-        "employer": ParagraphStyle("employer", fontName="Calibri", fontSize=9,
-                                    alignment=TA_LEFT, spaceBefore=6, spaceAfter=0),
-        "title": ParagraphStyle("title", fontName="Calibri-Italic", fontSize=9,
-                                 alignment=TA_LEFT, spaceBefore=0, spaceAfter=3),
-        "bullet": ParagraphStyle("bullet", fontName="Calibri", fontSize=9,
-                                  alignment=TA_LEFT, spaceBefore=2, leading=11,
+        "summary": ParagraphStyle("summary", fontName="Calibri", fontSize=10.5,
+                                   alignment=TA_LEFT, spaceBefore=2, spaceAfter=2,
+                                   leading=12.5),
+        "employer": ParagraphStyle("employer", fontName="Calibri", fontSize=10.5,
+                                    alignment=TA_LEFT, spaceBefore=3, spaceAfter=0),
+        "title": ParagraphStyle("title", fontName="Calibri-Italic", fontSize=10,
+                                 alignment=TA_LEFT, spaceBefore=0, spaceAfter=1),
+        "bullet": ParagraphStyle("bullet", fontName="Calibri", fontSize=10.5,
+                                  alignment=TA_LEFT, spaceBefore=0.75, leading=12,
                                   leftIndent=14, firstLineIndent=-14),
-        "edu": ParagraphStyle("edu", fontName="Calibri", fontSize=8.5,
-                               alignment=TA_LEFT, spaceBefore=1.5, leading=10.5),
+        "edu": ParagraphStyle("edu", fontName="Calibri", fontSize=9.5,
+                               alignment=TA_LEFT, spaceBefore=1.5, leading=11.5),
     }
 
     def section_header(text: str):
@@ -111,20 +111,20 @@ def build_resume_pdf(state: dict, output_path: Path):
 
     story += section_header("Professional Experience")
     for job in state["experience"]:
-        story.append(Paragraph(
+        # Each employer's header/title/bullets move to the next page as one
+        # unit rather than splitting mid-entry (e.g. header + one bullet
+        # stranded at the bottom of a page, rest on the next).
+        job_flowables = [Paragraph(
             f"<b>{_escape(job['employer'])}</b>  |  {_escape(job['dates'])}",
             styles["employer"],
-        ))
+        )]
         if job.get("title"):
-            story.append(Paragraph(_escape(job["title"]), styles["title"]))
+            job_flowables.append(Paragraph(_escape(job["title"]), styles["title"]))
         for b in job["bullets"]:
             if b.strip():
-                story.append(bullet(b))
+                job_flowables.append(bullet(b))
+        story.append(KeepTogether(job_flowables))
 
-    # Skills/Education/Interests start fresh on page 2 -- keeps Professional
-    # Experience from awkwardly splitting across a page break, and groups the
-    # shorter reference sections together.
-    story.append(PageBreak())
     story += section_header("Skills")
     for s in state["skills"]:
         if s.strip():
@@ -144,8 +144,8 @@ def build_resume_pdf(state: dict, output_path: Path):
     doc = SimpleDocTemplate(
         str(output_path),
         pagesize=letter,
-        topMargin=0.5 * inch, bottomMargin=0.5 * inch,
-        leftMargin=0.625 * inch, rightMargin=0.625 * inch,
+        topMargin=0.35 * inch, bottomMargin=0.35 * inch,
+        leftMargin=0.55 * inch, rightMargin=0.55 * inch,
         title=f"{contact['name']} Resume",
     )
     doc.build(story)
