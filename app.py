@@ -180,7 +180,8 @@ def _checklist_with_drafts(master_resume: str, job_fields: dict, master_skills: 
             drafts = suggest_bullet_options(master_resume, job_fields, [
                 {"text": c["text"], "role_key": c.get("likely_role") or ROLE_KEYS[0],
                  "employer": META_BY_ROLE[c.get("likely_role") or ROLE_KEYS[0]]["employer"],
-                 "title": META_BY_ROLE[c.get("likely_role") or ROLE_KEYS[0]]["title"]}
+                 "title": META_BY_ROLE[c.get("likely_role") or ROLE_KEYS[0]]["title"],
+                 "key_terms": c.get("key_terms") or []}
                 for c in todo
             ], master_skills)
             for c, options in zip(todo, drafts):
@@ -392,7 +393,8 @@ def generate():
             else:
                 answers.append({"index": i, "requirement": requirement, "role_key": role_key,
                                 "employer": meta["employer"], "title": meta["title"],
-                                "draft": draft, "draft_is_real": draft_is_real, "notes": notes})
+                                "draft": draft, "draft_is_real": draft_is_real, "notes": notes,
+                                "key_terms": item.get("key_terms") or []})
             if request.form.get(f"cov_{i}_replace") and quote:
                 replace_requests[i] = item
 
@@ -495,6 +497,11 @@ def generate():
         skills = tailored.get("skills_section") or master_skills[:3]
         skills = _ensure_languages_included(skills, master_skills)
 
+        # The posting's key terms per responsibility/qualification, for the
+        # edit page's live "posting language" checklist.
+        posting_terms = [{"item": c["text"], "source": c.get("source", ""), "terms": c["key_terms"]}
+                         for c in coverage if c.get("checkable") and c.get("key_terms")]
+
         experience = [
             {
                 "employer": meta["employer"],
@@ -534,6 +541,7 @@ def generate():
             research_brief=brief,
             initial_fit=initial_fit,
             initial_fit_json=json.dumps(initial_fit),
+            posting_terms_json=json.dumps(posting_terms),
         )
 
     except Exception as e:
@@ -621,6 +629,7 @@ def generate_pdf():
             research_brief=request.form.get("research_brief", ""),
             initial_fit_json=request.form.get("initial_fit_json", "{}"),
             initial_fit=json.loads(request.form.get("initial_fit_json", "{}")),
+            posting_terms_json=request.form.get("posting_terms_json", "[]"),
         )
 
     except Exception as e:
@@ -736,10 +745,12 @@ def suggest_options():
             return {"error": "Missing the role or the posting item."}, 400
         job_fields = json.loads(request.form.get("job_fields_json", "{}"))
         avoid = [a for a in json.loads(request.form.get("avoid", "[]")) if isinstance(a, str)][:12]
+        key_terms = [t for t in json.loads(request.form.get("key_terms", "[]")) if isinstance(t, str)][:12]
         options = suggest_bullet_options(
             load_master_resume(), job_fields,
             [{"text": requirement, "role_key": role_key, "employer": meta["employer"],
-              "title": meta["title"], "source_bullet": request.form.get("source_bullet", "").strip()}],
+              "title": meta["title"], "key_terms": key_terms,
+              "source_bullet": request.form.get("source_bullet", "").strip()}],
             get_master_skills(), avoid=avoid,
         )
         return {"options": options[0] if options else []}

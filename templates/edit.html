@@ -93,6 +93,14 @@
     .outreach-warnings { background: #fff8e1; border: 1px solid #f0d878; color: #7a5c00; border-radius: 6px; padding: 8px 12px; font-size: 0.84rem; margin-top: 10px; }
     .outreach-warnings ul { margin: 4px 0 0 18px; padding: 0; }
     .evidence { font-size: 0.78rem; color: #888; margin-top: 6px; }
+    .terms-card h2 { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+    .terms-score { font-size: 0.85rem; font-weight: 600; color: #555; white-space: nowrap; }
+    .terms-intro { font-size: 0.85rem; color: #555; margin-bottom: 10px; line-height: 1.45; }
+    .terms-item { padding: 8px 0; border-top: 1px solid #f0f0f0; }
+    .terms-item-text { font-size: 0.84rem; color: #333; margin-bottom: 5px; }
+    .term-chip { display: inline-block; font-size: 0.76rem; padding: 2px 8px; border-radius: 10px; margin: 2px 4px 2px 0; }
+    .term-chip.present { background: #e8f5e9; color: #1a5e20; }
+    .term-chip.missing { background: #fdecea; color: #b91c1c; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -160,6 +168,16 @@
     <div class="fit-note">This is from before you started editing, screened against your full master resume. Click Re-check Fit any time to see how your edits above have changed it for this specific draft.</div>
   </div>
 
+  <div class="card terms-card" id="termsCard" hidden>
+    <h2>Posting language on this resume <span class="terms-score" id="termsScore"></span></h2>
+    <div class="terms-intro">
+      Recruiters and screening software look for the posting's own words. <span class="term-chip missing">Red</span> terms from
+      each responsibility aren't anywhere on the resume yet. Work one in only where it's true, using the edit box in the section
+      it belongs to. This updates as you edit.
+    </div>
+    <div id="termsList"></div>
+  </div>
+
   {% if just_saved %}
     <div class="saved-banner">✓ Saved - {{ resume_filename }} has been rebuilt from what's below.</div>
   {% endif %}
@@ -216,6 +234,7 @@
     <input type="hidden" name="job_fields_json" value="{{ job_fields_json }}">
     <input type="hidden" name="research_brief" value="{{ research_brief }}">
     <input type="hidden" name="initial_fit_json" value="{{ initial_fit_json }}">
+    <input type="hidden" name="posting_terms_json" value="{{ posting_terms_json | default('[]') }}">
 
     <div class="card">
       <h2>Contact</h2>
@@ -590,6 +609,74 @@
         .catch(function (e) { statusEl.textContent = 'Error: ' + e.message; });
     })();
     {% endif %}
+  </script>
+  <script>
+    // Live "posting language" checklist: which of the posting's key terms the
+    // resume uses. Same matching rule as missing_terms() in gemini_client.py
+    // -- keep the two in sync.
+    (function () {
+      var card = document.getElementById('termsCard');
+      var field = document.querySelector('input[name="posting_terms_json"]');
+      if (!card || !field) return;
+      var items;
+      try { items = JSON.parse(field.value || '[]'); } catch (err) { items = []; }
+      if (!items.length) return;
+      var STOP = ['and', 'or', 'the', 'a', 'an', 'of', 'to', 'for', 'in', 'on', 'with', 'by', 'from', 'as',
+                  'at', 'into', 'that', 'this', 'these', 'their', 'its', 'our', 'your', 'be', 'is', 'are'];
+      function stems(term) {
+        return term.toLowerCase().split(/[^a-z0-9]+/)
+          .filter(function (w) { return w && STOP.indexOf(w) < 0; })
+          .map(function (w) { return w.length >= 7 ? w.slice(0, 6) : (w.length >= 5 ? w.slice(0, -1) : w); });
+      }
+      function present(text, term) {
+        var s = stems(term);
+        return s.length > 0 && s.every(function (st) { return new RegExp('\\b' + st).test(text); });
+      }
+      function resumeText() {
+        var parts = [];
+        document.querySelectorAll('textarea').forEach(function (t) {
+          if (/^(summary|skills|interests|bullets_\d+)$/.test(t.name)) parts.push(t.value);
+        });
+        return parts.join('\n').toLowerCase();
+      }
+      var list = document.getElementById('termsList');
+      var lastText = null;
+      function render() {
+        var text = resumeText();
+        if (text === lastText) return;
+        lastText = text;
+        var total = 0, found = 0;
+        list.innerHTML = '';
+        items.forEach(function (it) {
+          var row = document.createElement('div');
+          row.className = 'terms-item';
+          var label = document.createElement('div');
+          label.className = 'terms-item-text';
+          label.textContent = it.item;
+          row.appendChild(label);
+          it.terms.forEach(function (t) {
+            var ok = present(text, t);
+            total++;
+            if (ok) found++;
+            var chip = document.createElement('span');
+            chip.className = 'term-chip ' + (ok ? 'present' : 'missing');
+            chip.textContent = (ok ? '✓ ' : '') + t;
+            row.appendChild(chip);
+          });
+          list.appendChild(row);
+        });
+        document.getElementById('termsScore').textContent = found + ' of ' + total + ' terms used';
+      }
+      card.hidden = false;
+      render();
+      var timer;
+      document.addEventListener('input', function (e) {
+        if (e.target.tagName === 'TEXTAREA') { clearTimeout(timer); timer = setTimeout(render, 250); }
+      });
+      // The section edit boxes replace textarea text from script, which fires
+      // no input event -- a cheap periodic check catches those.
+      setInterval(render, 2000);
+    })();
   </script>
 </body>
 </html>

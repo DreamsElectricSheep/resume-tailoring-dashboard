@@ -137,6 +137,7 @@
              data-evidence-role="{{ item.evidence_role or '' }}"
              data-quote="{{ item.evidence_quote or '' }}"
              data-drafted-role="{{ default_role }}"
+             data-terms='{{ (item.key_terms or [])|tojson }}'
              data-options='{{ (item.options or [])|tojson }}'>
           <label for="cov_{{ item.index }}_role">Which role?</label>
           <select name="cov_{{ item.index }}_role" id="cov_{{ item.index }}_role" class="role-select">
@@ -285,6 +286,7 @@
       form.append('role_key', panel.querySelector('.role-select').value);
       form.append('job_fields_json', jobFieldsJson);
       form.append('avoid', JSON.stringify(more ? shown : []));
+      form.append('key_terms', panel.dataset.terms || '[]');
       if (usingRealWording(panel)) form.append('source_bullet', panel.dataset.quote);
       var token = panel._token = (panel._token || 0) + 1;  // a newer request wins
       status.textContent = 'Drafting suggestions...';

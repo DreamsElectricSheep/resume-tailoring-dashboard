@@ -355,9 +355,20 @@ def draft_resume_content(master_resume: str, style_examples: list[str], job_fiel
     # open-source-research role) over ones that matched the job.
     covered = [c for c in (coverage_map or []) if c.get("covered") and c.get("evidence_role")]
     coverage_block = "\n".join(
-        f"- [{c.get('source', 'item')}] {c['text']}\n    evidence under {c['evidence_role']}: {c.get('evidence', '')}"
+        f"- [{c.get('source', 'item')}] {c['text']}\n"
+        + (f"    key terms: {', '.join(c['key_terms'])}\n" if c.get("key_terms") else "")
+        + f"    evidence under {c['evidence_role']}: {c.get('evidence', '')}"
         for c in covered
     ) or "(no coverage map available -- judge relevance from the posting fields directly)"
+    # Items the master resume does NOT show. Listed so the drafter knows not to
+    # smuggle their terms into other bullets: a test draft once turned
+    # "triaged cybertips and referrals" into "triaged leads across open-source
+    # tools" to cover an open-source-research item nothing on file supported.
+    uncovered = [c for c in (coverage_map or []) if c.get("checkable") and not c.get("covered")]
+    uncovered_block = "\n".join(
+        f"- {c['text']}" + (f"  (terms: {', '.join(c['key_terms'])})" if c.get("key_terms") else "")
+        for c in uncovered
+    ) or "(none)"
 
     confirmed = {k: v for k, v in (confirmed_bullets or {}).items() if v}
     confirmed_block = "\n".join(
@@ -435,6 +446,32 @@ current role may use up to 6 bullets when needed to cover the posting; every oth
 at 4 (or fewer, per the exception above). An earlier review pass already matched posting items to
 evidence in the master resume -- use it as your selection guide:
 {coverage_block}
+
+MIRROR THE POSTING'S LANGUAGE: recruiters and screening systems match on the posting's own words,
+but a person reads every bullet, so mirror the way a skilled resume writer would. When a bullet
+covers a posting item from the guide above, work in that item's KEY TERMS (the posting's own verbs
+and nouns, or a direct inflection like "evaluated" for "evaluate", never a synonym) wherever the
+fact supports them, including what the documented work inherently involves for anyone doing it
+(e.g. reconciling accounts inherently means reviewing transactions and verifying their accuracy).
+Whenever the posting's verb and yours describe the same real action, use the posting's verb (e.g.
+a fact about distributing reports becomes "disseminated reports" when the posting says
+"disseminate").
+Keep every bullet reading like the candidate's own accomplishment, not the job description: never
+copy a posting phrase longer than three words verbatim, never stack several posting phrases into
+one sentence, keep the fact's own specifics (its domains, partners, numbers, and RESULTS, such as
+an adoption, ranking, or outcome) instead of trading them for keywords, and spread an item's terms
+across bullets when one bullet can't carry them naturally. A key term may describe the WORK; it
+never becomes a new RESULT the fact doesn't state. Never put a number from the posting (such as a
+years-of-experience floor) in a bullet.
+Mirroring changes the WORDS, never the FACTS: leave a term out when using it would contradict the
+fact or require a source, tool, channel, data type, separate activity, or outcome the fact doesn't
+establish. The candidate reviews every bullet, sees which posting terms are still missing, and adds
+those through the checklist. The summary may use key terms the resume as a whole supports.
+
+NOT YET ON FILE: the master resume does not show these posting items. Unless a
+CANDIDATE-CONFIRMED BULLET below covers one, never claim it or work its terms into any other
+bullet or the summary -- those are gaps the candidate answers on their own checklist:
+{uncovered_block}
 
 CANDIDATE-CONFIRMED BULLETS: the candidate just confirmed the experiences below, in their own
 words, specifically for this posting. Each bullet below MUST appear VERBATIM under the employer it
@@ -549,6 +586,41 @@ def _norm_text(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
 
+# Posting key-term matching. A term like "accurate and timely" counts as
+# present when each of its significant words appears at a word start in
+# inflected form ("evaluate" ~ "evaluated"/"evaluation", "plans" ~ "plan").
+# templates/edit.html's live "posting language" checklist implements the
+# same rule in JavaScript -- keep the two in sync.
+_TERM_STOPWORDS = {"and", "or", "the", "a", "an", "of", "to", "for", "in", "on", "with", "by",
+                   "from", "as", "at", "into", "that", "this", "these", "their", "its", "our",
+                   "your", "be", "is", "are"}
+
+
+# Single generic nouns that are never worth forcing into a bullet; the
+# prompt asks for these to be left out, this catches the times it doesn't
+# (e.g. "people", "property", "ideas" lifted from an employer's slogan).
+_GENERIC_TERMS = {"people", "property", "ideas", "concerns", "issues", "teams", "team", "things",
+                  "organizations", "others", "matters", "areas", "company", "business"}
+
+
+def _term_stems(term: str) -> list[str]:
+    def stem(w: str) -> str:
+        return w[:6] if len(w) >= 7 else (w[:-1] if len(w) >= 5 else w)
+    return [stem(w) for w in re.split(r"[^a-z0-9]+", (term or "").lower())
+            if w and w not in _TERM_STOPWORDS]
+
+
+def missing_terms(text: str, terms: list[str]) -> list[str]:
+    """The key terms from `terms` that don't appear in `text`."""
+    low = (text or "").lower()
+    out = []
+    for t in terms or []:
+        stems = _term_stems(t)
+        if stems and not all(re.search(r"\b" + re.escape(s), low) for s in stems):
+            out.append(t)
+    return out
+
+
 def map_requirement_coverage(master_resume: str, job_fields: dict,
                              employer_names: list[str]) -> list[dict]:
     """Backs the review page's responsibilities checklist: for every
@@ -598,6 +670,17 @@ For EACH numbered posting item below, decide:
 - likely_role: when NOT covered, the employer key whose work in the master resume is most closely
   related to this item, i.e. where the candidate would most plausibly have done it. null if nothing
   in the resume is related. null when covered.
+- key_terms: the words a recruiter or screening system would scan a resume for on this item, in
+  the posting's own wording: action verbs, skills, deliverables, and named criteria or qualities.
+  Each term 1-3 words; split longer phrases into separate terms. At most 10 per item. Never drop
+  a member of a list the posting spells out ("fast, accurate, and secure" -> "fast", "accurate",
+  "secure"): every listed verb, criterion, and quality is its own term. Example
+  (deliberately unrelated to this candidate): "Design, build, and maintain reliable data pipelines
+  that support reporting across finance and operations" -> ["design", "build", "maintain",
+  "reliable", "data pipelines", "reporting"]. Leave out: generic nouns (people, issues, concerns,
+  teams), years-of-experience or other durations (dates on a resume show those), the hiring
+  company's name, and the hiring company's own mission or slogan phrasing about what it protects
+  or serves. Empty list when checkable is false.
 - question: a plain-language yes/no question asking whether the candidate has ever done this,
   in second person, specific to the item, no jargon. Example: "Have you used publicly available
   sources (news, social media, public records) to research physical security threats?"
@@ -612,7 +695,7 @@ POSTING ITEMS:
 {numbered}
 
 Return JSON shaped exactly like:
-{{"items": [{{"index": 0, "checkable": true, "covered": false, "evidence_role": null, "evidence": "", "evidence_quote": "", "likely_role": "...", "question": "...", "result_hint": "..."}}]}}
+{{"items": [{{"index": 0, "checkable": true, "covered": false, "evidence_role": null, "evidence": "", "evidence_quote": "", "likely_role": "...", "key_terms": ["..."], "question": "...", "result_hint": "..."}}]}}
 One entry per posting item, using the same index numbers as above.
 
 MASTER RESUME:
@@ -629,6 +712,24 @@ MASTER RESUME:
     # A quote only counts if it really is master-resume text: it's offered to
     # the candidate as "your current wording", numbers and all.
     resume_norm = _norm_text(master_resume)
+    company = (job_fields.get("company") or "").strip().lower()
+
+    def _clean_terms(raw) -> list[str]:
+        terms, seen = [], set()
+        for t in raw if isinstance(raw, list) else []:
+            if not isinstance(t, str):
+                continue
+            t = " ".join(t.split()).strip(" .,;:")
+            key = t.lower()
+            # Backstops for the prompt's term rules: short terms only, and no
+            # durations ("4 years of experience") or company names.
+            if (not t or len(t.split()) > 4 or key in seen or not _term_stems(t)
+                    or re.search(r"\d|\byears?\b", key) or (company and company in key)
+                    or key in _GENERIC_TERMS):
+                continue
+            seen.add(key)
+            terms.append(t)
+        return terms[:10]
 
     out = []
     for i, it in enumerate(items):
@@ -648,6 +749,7 @@ MASTER RESUME:
             "evidence": (r.get("evidence") or "").strip() if covered else "",
             "evidence_quote": quote,
             "likely_role": likely if (not covered and likely in employer_names) else None,
+            "key_terms": _clean_terms(r.get("key_terms")),
             "question": (r.get("question") or "").strip() or f"Have you done this? {it['text']}",
             # The template prefixes "e.g." itself.
             "result_hint": re.sub(r"^\s*(e\.g\.|for example)[:,]?\s*", "",
@@ -688,30 +790,39 @@ def _force_placeholders(text: str, allowed: set[str]) -> str:
 def suggest_bullet_options(master_resume: str, job_fields: dict, items: list[dict],
                            master_skills: list[str], avoid: list[str] | None = None) -> list[list[str]]:
     """Drafts 3 example bullets per checklist item for the candidate to pick
-    from and edit, instead of writing problem / action / result from scratch.
-    Each item dict has text (the posting item), role_key, employer, title, and
-    optionally source_bullet: the candidate's real current wording when they
-    are clarifying an item the resume already covers.
+    from, instead of writing problem / action / result from scratch. Each
+    item dict has text (the posting item), role_key, employer, title, and
+    optionally key_terms (from map_requirement_coverage) and source_bullet:
+    the candidate's real current wording when they are clarifying an item
+    the resume already covers.
+
+    Every draft must use every one of the item's key terms -- the posting's
+    own words are what a recruiter or screening system matches on. Checked
+    in code: drafts missing terms trigger one rewrite, and the 3 drafts that
+    cover the most terms are kept.
 
     These are suggestions, not facts. Nothing reaches the resume until the
-    candidate picks one, edits it, and fills every [placeholder] -- so the
-    drafts carry no numbers at all, except numbers already in source_bullet
-    (real figures the candidate's own bullet states), enforced in code."""
+    candidate picks one and confirms it, so the drafts carry no numbers at
+    all, except numbers already in source_bullet (real figures the
+    candidate's own bullet states), enforced in code."""
     if not items:
         return []
     skills_block = "\n".join(f"- {s}" for s in master_skills)
-    avoid_block = ""
-    if avoid:
-        avoid_block = ("\nThe candidate has already seen these drafts. Write NEW angles, not rewordings:\n"
-                       + "\n".join(f"- {a}" for a in avoid))
     blocks = []
     for i, it in enumerate(items):
         line = f"{i}. [{it['employer']} - {it['title']}] {it['text']}"
+        if it.get("key_terms"):
+            line += f"\n   KEY TERMS: {', '.join(it['key_terms'])}"
         if it.get("source_bullet"):
             line += f"\n   CANDIDATE'S CURRENT REAL BULLET FOR THIS: {it['source_bullet']}"
         blocks.append(line)
 
-    prompt = f"""You are drafting example resume bullets for a candidate to choose from and then edit.
+    def _prompt(extra: str, seen: list[str]) -> str:
+        avoid_block = ""
+        if seen:
+            avoid_block = ("\nThe candidate has already seen these drafts. Write NEW angles, not rewordings:\n"
+                           + "\n".join(f"- {a}" for a in seen))
+        return f"""You are drafting example resume bullets for a candidate to choose from and then confirm.
 For each posting item below, draft 3 DIFFERENT example bullets describing how this candidate would
 plausibly have done that work in the named role, so they can pick the closest one and correct it.
 Return ONLY JSON.
@@ -721,20 +832,25 @@ Return ONLY JSON.
 {JARGON_TRANSLATION_RULE}
 
 These are drafts the candidate will verify and correct, so:
+- USE THE POSTING'S OWN WORDS: every draft must work in EVERY one of the item's KEY TERMS, in the
+  posting's own wording or a direct inflection of it ("evaluated" for "evaluate", "plan" for
+  "plans"), never a synonym, so a recruiter or screening system sees the match. Weave them into
+  natural sentences; don't list them. The 3 drafts differ in situation and angle, never in which
+  terms they cover. (When an item has no KEY TERMS line, use its main verbs and nouns the same way.)
 - Ground each draft in what the master resume shows about that role: the same kind of work,
   mission, partners, and scale. Never invent a new job function, employer, award, or title.
 - NUMBERS: never write a number, percentage, dollar amount, count, or timeframe of your own. Put a
   placeholder in square brackets wherever one belongs, e.g. "[#] threats", "by [X]%", "within [#]
   hours". Every draft must end with a measurable result built around such a placeholder.
 - When an item includes the CANDIDATE'S CURRENT REAL BULLET, the candidate is clarifying an
-  existing fact: rewrite THAT bullet to address the posting item more directly. Keep its real facts
-  and numbers exactly; any new number you would add still goes in a [placeholder].
+  existing fact: rewrite THAT bullet to address the posting item and its key terms directly. Keep
+  its real facts and numbers exactly; any new number you would add still goes in a [placeholder].
 - TOOLS: name a specific tool or platform only if it appears in the skills inventory below;
   otherwise describe it generically (e.g. "public social media and news sources").
 - The 3 drafts must be genuinely different angles on the item (e.g. an ongoing routine, a specific
   investigation, a product or briefing for leadership), not rewordings of one idea.
-- FORMAT: "Short Label: description." A 2-5 word label, then one or two sentences under 45 words,
-  Problem -> Action -> Result, past tense, no first person.{avoid_block}
+- FORMAT: "Short Label: description." A 2-5 word label, then one or two sentences under 55 words,
+  Problem -> Action -> Result, past tense, no first person.{extra}{avoid_block}
 
 ITEMS:
 {chr(10).join(blocks)}
@@ -753,26 +869,44 @@ MASTER RESUME:
 
 POSTING: {job_fields.get('role_title')} at {job_fields.get('company')}
 """
-    result = _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.7))
-    by_index = {}
-    for r in result.get("items", []) if isinstance(result, dict) else []:
-        if isinstance(r, dict) and isinstance(r.get("index"), int):
-            by_index[r["index"]] = r
+
+    def _run(extra: str = "", seen: list[str] | None = None) -> dict[int, list[str]]:
+        result = _strip_em_dashes(_call_json(_prompt(extra, seen or []), MODEL_QUALITY, temperature=0.7))
+        found = {}
+        for r in result.get("items", []) if isinstance(result, dict) else []:
+            if isinstance(r, dict) and isinstance(r.get("index"), int):
+                found[r["index"]] = [o.strip() for o in r.get("options") or []
+                                     if isinstance(o, str) and ":" in o]
+        return found
+
+    avoid = list(avoid or [])
+    first = _run(seen=avoid)
+    gaps = {i: [missing_terms(o, it.get("key_terms") or []) for o in first.get(i, [])]
+            for i, it in enumerate(items)}
+    retry = {}
+    if any(any(m) or not first.get(i) for i, m in gaps.items()):
+        notes = "; ".join(
+            f"item {i} drafts left out: {', '.join(sorted({t for m in ms for t in m}))}"
+            for i, ms in gaps.items() if any(ms)
+        )
+        retry = _run(f"\nA previous attempt left KEY TERMS out ({notes}). Every draft must use every key term.",
+                     seen=avoid)
 
     out = []
-    avoid_norm = {_norm_text(a) for a in (avoid or [])}
+    avoid_norm = {_norm_text(a) for a in avoid}
     for i, it in enumerate(items):
         allowed = _numbers_in(it.get("source_bullet") or "")
-        seen, options = set(), []
-        for opt in by_index.get(i, {}).get("options") or []:
-            if not isinstance(opt, str) or ":" not in opt:
-                continue
-            opt = _force_placeholders(opt.strip(), allowed)
+        terms = it.get("key_terms") or []
+        candidates, seen = [], set()
+        for opt in first.get(i, []) + retry.get(i, []):
+            opt = _force_placeholders(opt, allowed)
             key = _norm_text(opt)
             if key and key not in seen and key not in avoid_norm:
                 seen.add(key)
-                options.append(opt)
-        out.append(options[:3])
+                candidates.append(opt)
+        # Fewest missing key terms first; ties keep the model's order.
+        candidates.sort(key=lambda o: len(missing_terms(o, terms)))
+        out.append(candidates[:3])
     return out
 
 
@@ -801,9 +935,10 @@ def compose_checklist_bullets(answers: list[dict], job_fields: dict) -> tuple[li
             draft = f"Starting draft ({kind}): {a['draft']}"
         else:
             draft = "Starting draft: none, build from the notes alone"
+        terms = f"\nKey terms of that posting item: {', '.join(a['key_terms'])}" if a.get("key_terms") else ""
         return (f"ITEM {i}\n"
                 f"Employer: {a['employer']} ({a['title']})\n"
-                f"Posting item it answers: {a['requirement']}\n"
+                f"Posting item it answers: {a['requirement']}{terms}\n"
                 f"{draft}\n"
                 f"Candidate's notes: {a.get('notes') or '(none)'}")
 
@@ -826,8 +961,12 @@ RULES:
   Never leave a [placeholder] in the output, and never invent or estimate a number.
 - Numbers may come ONLY from the notes, or from a draft marked REAL. Never from the posting item.
 - With no draft, build the bullet from the notes alone.
+- KEEP THE POSTING'S OWN WORDS: use every one of the item's key terms that the draft or notes
+  support, worded as the posting words it (or a direct inflection, never a synonym), because that
+  is what a recruiter or screening system matches on. Drop a key term only when the notes say that
+  part isn't true.
 - Write polished resume language, not the candidate's casual phrasing.
-- FORMAT: "Short Label: description." A 2-5 word label, then one or two sentences under 45 words,
+- FORMAT: "Short Label: description." A 2-5 word label, then one or two sentences under 55 words,
   Problem -> Action -> Result when the material supports it, past tense, no first person.{extra}
 
 {chr(10).join(_block(i, a) for i, a in enumerate(answers))}
