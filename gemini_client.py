@@ -41,11 +41,14 @@ NO_EM_DASH_RULE = (
 # rule can't drift out of sync between the two prompts that need it.
 JARGON_TRANSLATION_RULE = (
     "JARGON TRANSLATION: if a term only makes sense to someone from a specific specialized world "
-    '(e.g. a statute/order type like "2703(d) order returns", an internal system name, or an '
+    "(e.g. a statute or order type, an internal system name, or an "
     'agency-specific acronym like "TRAP-18", "BAU", "NVE", "CSAM", "BOLO") and the target posting '
     "is OUTSIDE that world, generalize it to plain language a reader in the target industry would "
-    'recognize (e.g. "court-authorized legal process returns" instead of naming the specific order '
-    "type). Do the opposite when the posting IS in that same world -- the specific term is a "
+    'recognize (e.g. "a structured violence-risk assessment framework" instead of "TRAP-18"). '
+    # The example used to be a legal-process-returns phrasing; an example inside
+    # the instructions reads to the model as expected content, and that exact
+    # phrase kept surfacing on postings that never mentioned legal process.
+    "Do the opposite when the posting IS in that same world -- the specific term is a "
     "credibility signal there, keep it. This is a rewording judgment call, not a new fact -- the "
     "action described must still be the same real thing. When in doubt, spell it out in plain "
     "language rather than leaving a bare acronym."
@@ -163,6 +166,12 @@ Fields:
 - preferred_qualifications (array of strings) -- items the posting itself frames as preferred, a
   plus, or nice-to-have, NOT part of the hard bar above. Same extraction rules: verbatim, one per
   entry, don't generalize specific tool/skill names.
+- responsibilities (array of strings) -- what the person will actually DO in the job: every item
+  under a heading like "Responsibilities", "What you'll do", "In this role you will", or "Key
+  duties". Extract verbatim, one duty per entry, never merged or generalized. If the posting has no
+  such list, extract the concrete duty statements from its description prose instead. These are
+  separate from the qualifications above -- a responsibility is work performed in the role, a
+  qualification is something the candidate must already have.
 - mission_or_values_language (array of strings) -- verbatim short quotes from the posting that
   express the company's stated mission/values (useful for a cover-letter-style tailored summary)
 - red_flags_or_dealbreakers (array of strings or empty array) -- binary/administrative blockers
@@ -304,7 +313,9 @@ Return ONLY JSON with this shape:
 
 def draft_resume_content(master_resume: str, style_examples: list[str], job_fields: dict,
                           research_brief: str, employer_names: list[str],
-                          master_skills: list[str], user_instructions: str = "") -> dict:
+                          master_skills: list[str], user_instructions: str = "",
+                          coverage_map: list | None = None,
+                          confirmed_bullets: dict | None = None) -> dict:
     """The drafting call -- only invoked after the user has reviewed fit_score/
     gaps from score_fit() and decided the posting is worth pursuing. Hard-
     constrained to never invent a new employer, metric, or skill ON ITS OWN
@@ -336,6 +347,24 @@ def draft_resume_content(master_resume: str, style_examples: list[str], job_fiel
     employer_list = "\n".join(f"- {e}" for e in employer_names)
     skills_block = "\n".join(f"- {s}" for s in master_skills)
     instructions_block = user_instructions.strip() or "(none provided -- use your own judgment on relevance/emphasis)"
+
+    # Which existing master-resume fact covers which posting item, from
+    # map_requirement_coverage() at /analyze time. Steers bullet SELECTION
+    # toward what the posting asks for -- without it, the model picked
+    # generically impressive bullets (e.g. legal-process returns on an
+    # open-source-research role) over ones that matched the job.
+    covered = [c for c in (coverage_map or []) if c.get("covered") and c.get("evidence_role")]
+    coverage_block = "\n".join(
+        f"- [{c.get('source', 'item')}] {c['text']}\n    evidence under {c['evidence_role']}: {c.get('evidence', '')}"
+        for c in covered
+    ) or "(no coverage map available -- judge relevance from the posting fields directly)"
+
+    confirmed = {k: v for k, v in (confirmed_bullets or {}).items() if v}
+    confirmed_block = "\n".join(
+        f"- {role}:\n" + "\n".join(f"    * {b}" for b in bullets)
+        for role, bullets in confirmed.items()
+    ) or "(none this round)"
+
     prompt = f"""You are tailoring a resume for a specific job application. You are given:
 1. The candidate's MASTER RESUME (the only source of truth for facts -- employers, dates,
    achievements, metrics, skills)
@@ -393,6 +422,25 @@ in different words/label under a new theme -- that's still fabricating a distinc
 out of non-distinct substance, not meaningfully different from inventing one outright. A 3-bullet
 section that's fully honest beats a 4-bullet section where two entries are the same fact twice:
 {employer_list}
+
+BULLET SELECTION -- COVER THE POSTING: the TARGET JOB POSTING FIELDS below list the job's
+responsibilities and qualifications. Choose bullets so that EVERY responsibility and qualification
+the master resume gives real evidence for is addressed by at least one bullet somewhere on the
+resume, preferring the candidate's current role (the FIRST employer in the list above) whenever the
+evidence exists there. When an employer has more real achievements than you need, pick the ones
+that map to a specific responsibility or qualification in this posting. An achievement that maps to
+nothing in the posting must be left out in favor of one that does, however impressive it sounds in
+general. The 4-bullet floor is about COUNT, never about including any particular achievement. The
+current role may use up to 6 bullets when needed to cover the posting; every other employer stays
+at 4 (or fewer, per the exception above). An earlier review pass already matched posting items to
+evidence in the master resume -- use it as your selection guide:
+{coverage_block}
+
+CANDIDATE-CONFIRMED BULLETS: the candidate just confirmed the experiences below, in their own
+words, specifically for this posting. Each bullet below MUST appear VERBATIM under the employer it
+is listed under -- do not reword, merge, or drop it. Each counts toward that employer's bullets,
+and you must not write a second bullet restating the same work:
+{confirmed_block}
 
 BULLET FORMAT: each bullet is a single string in the form "Short Label: description sentence(s)."
 -- a short (2-5 word) bolded-style label naming the theme, a colon, then the rewritten
@@ -493,6 +541,204 @@ RESEARCH BRIEF:
 ---
 """
     return _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.4))
+
+
+def map_requirement_coverage(master_resume: str, job_fields: dict,
+                             employer_names: list[str]) -> list[dict]:
+    """Backs the review page's responsibilities checklist: for every
+    responsibility and qualification in the posting, says whether the master
+    resume already shows the candidate DOING it (and where), so the
+    candidate is only asked about what's genuinely missing.
+
+    The posting text in each returned item comes from job_fields in code,
+    never from the model, so the checklist always shows the posting's own
+    wording. Errs toward "not covered": a false "not covered" just costs the
+    candidate one checkbox, a false "covered" silently hides a real gap."""
+    items = []
+    for source, key in (("responsibility", "responsibilities"),
+                        ("minimum", "minimum_requirements"),
+                        ("preferred", "preferred_qualifications")):
+        for text in job_fields.get(key) or []:
+            if isinstance(text, str) and text.strip():
+                items.append({"source": source, "text": text.strip()})
+    if not items:
+        return []
+
+    numbered = "\n".join(f"{i}. [{it['source']}] {it['text']}" for i, it in enumerate(items))
+    employer_list = "\n".join(f"- {e}" for e in employer_names)
+    prompt = f"""You are checking a candidate's MASTER RESUME against each item in a job posting, so
+the candidate can be asked about anything the resume doesn't already show. Return ONLY JSON.
+
+{NO_EM_DASH_RULE}
+
+For EACH numbered posting item below, decide:
+- checkable: false ONLY when the item is purely a credential or logistics requirement that nobody
+  "does" (a degree, a certification, a work authorization, a location, a language). Anything that
+  describes work, a skill, or a kind of experience is checkable: true, including items phrased as
+  "N years of experience doing X".
+- covered: true ONLY when a SPECIFIC achievement or duty in the master resume shows the candidate
+  actually doing what the item describes. Similar-sounding or adjacent work is NOT coverage (e.g.
+  reviewing internal intelligence leads does not cover "use publicly available sources to research
+  risk" unless the resume says the work used open sources). A skills-list entry or a certification
+  alone is not coverage: the resume must show the work being done. When in doubt, covered: false.
+  The candidate will simply be asked, which costs nothing, while a false "covered" hides a gap.
+- evidence_role: when covered, the exact employer key from the list below that the evidence sits
+  under. If several roles show it, pick the most recent (earliest in the list). null when not covered.
+- evidence: when covered, a short paraphrase (under 25 words) of the specific master-resume fact
+  that covers it. Empty string when not covered.
+- question: a plain-language yes/no question asking whether the candidate has ever done this,
+  in second person, specific to the item, no jargon. Example: "Have you used publicly available
+  sources (news, social media, public records) to research physical security threats?"
+- result_hint: a short example of the kind of measurable result that would show impact for THIS
+  item (e.g. "assessments per month, faster turnaround, incidents avoided"). A hint for the
+  candidate, never a claim about them.
+
+EMPLOYER KEYS (most recent first):
+{employer_list}
+
+POSTING ITEMS:
+{numbered}
+
+Return JSON shaped exactly like:
+{{"items": [{{"index": 0, "checkable": true, "covered": false, "evidence_role": null, "evidence": "", "question": "...", "result_hint": "..."}}]}}
+One entry per posting item, using the same index numbers as above.
+
+MASTER RESUME:
+---
+{master_resume}
+---
+"""
+    result = _call_json(prompt, MODEL_QUALITY, temperature=0.0)
+    by_index = {}
+    for r in result.get("items", []) if isinstance(result, dict) else []:
+        if isinstance(r, dict) and isinstance(r.get("index"), int):
+            by_index[r["index"]] = r
+
+    out = []
+    for i, it in enumerate(items):
+        r = by_index.get(i, {})
+        role = r.get("evidence_role")
+        covered = bool(r.get("covered")) and role in employer_names
+        out.append({
+            "source": it["source"],
+            "text": it["text"],
+            "checkable": r.get("checkable", True) is not False,
+            "covered": covered,
+            "evidence_role": role if covered else None,
+            "evidence": (r.get("evidence") or "").strip() if covered else "",
+            "question": (r.get("question") or "").strip() or f"Have you done this? {it['text']}",
+            # The template prefixes "e.g." itself.
+            "result_hint": re.sub(r"^\s*(e\.g\.|for example)[:,]?\s*", "",
+                                  (r.get("result_hint") or "").strip(), flags=re.I),
+        })
+    return _strip_em_dashes(out)
+
+
+_ANSWER_NUMBER_RE = re.compile(r"\d[\d,.]*\d|\d")
+
+
+def _numbers_in(text: str) -> set[str]:
+    return {n.replace(",", "").rstrip(".") for n in _ANSWER_NUMBER_RE.findall(text or "")}
+
+
+def _candidate_words_bullet(label: str, answer: dict) -> str:
+    """Last-resort bullet built only from the candidate's own typed words --
+    used when the model twice produced a number the candidate never gave."""
+    parts = [p.strip().rstrip(".") for p in (answer.get("problem"), answer.get("action"),
+                                             answer.get("result")) if p and p.strip()]
+    body = ". ".join(p[0].upper() + p[1:] for p in parts)
+    return f"{label}: {body}." if body else ""
+
+
+def format_confirmed_bullets(answers: list[dict], job_fields: dict) -> list[dict]:
+    """Turns the review-page checklist answers ("yes, I've done this" plus
+    role, problem, what I did, result) into Problem -> Action -> Result
+    bullets. Each answer dict carries requirement, role_key, employer, title,
+    problem, action, result; returns [{role_key, requirement, bullet}].
+
+    Facts come only from the candidate's own answer. A number in the output
+    that isn't in the candidate's own words (requirement text excluded: the
+    posting's "4 years" is not the candidate's claim) triggers one stricter
+    retry, then a fallback to the candidate's own wording -- the same
+    code-backstop pattern as _strip_em_dashes, because prompt compliance
+    alone isn't reliable for the one thing that must never be invented."""
+    if not answers:
+        return []
+
+    def _prompt(extra: str = "") -> str:
+        blocks = "\n\n".join(
+            f"ANSWER {i}\n"
+            f"Employer: {a['employer']} ({a['title']})\n"
+            f"Posting item it answers: {a['requirement']}\n"
+            f"The problem or situation: {a.get('problem') or '(not given)'}\n"
+            f"What the candidate did: {a.get('action') or '(not given)'}\n"
+            f"The result: {a.get('result') or '(not given)'}"
+            for i, a in enumerate(answers)
+        )
+        return f"""Turn each of the candidate's answers below into ONE resume bullet. Return ONLY JSON.
+
+{NO_EM_DASH_RULE}
+
+{JARGON_TRANSLATION_RULE}
+
+FORMAT: "Short Label: description." A 2-5 word label naming the theme (ideally echoing the posting
+item it answers), a colon, then one or at most two sentences, under 45 words total, past tense, no
+first person ("I", "my").
+
+STRUCTURE: Problem -> Action -> Result. Open with the problem or situation when the candidate gave
+one, then what they did, then the result. Use a strong action verb for the action.
+
+FACTS, the most important rule: build each bullet ONLY from what the candidate wrote in that answer.
+You may tighten wording, fix grammar, and choose a stronger verb. You may NOT add any number,
+percentage, dollar amount, count, timeframe, tool, organization, or outcome the candidate did not
+write. Copy every number exactly as the candidate gave it. If the candidate gave no number, state the
+result in words from their answer and never estimate one. Never take a number from the posting item.
+If they gave no problem, start with the action.{extra}
+
+{blocks}
+
+Return JSON shaped exactly like:
+{{"bullets": [{{"index": 0, "bullet": "Label: ..."}}]}}
+One entry per answer, using the same index numbers.
+
+POSTING CONTEXT (for choosing the label and plain-language wording only, never a source of facts):
+{job_fields.get('role_title')} at {job_fields.get('company')}
+"""
+
+    def _run(extra: str = "") -> dict:
+        res = _strip_em_dashes(_call_json(_prompt(extra), MODEL_QUALITY, temperature=0.2))
+        return {b.get("index"): (b.get("bullet") or "").strip()
+                for b in (res.get("bullets", []) if isinstance(res, dict) else [])
+                if isinstance(b, dict)}
+
+    def _bad_numbers(i: int, bullet: str) -> set[str]:
+        a = answers[i]
+        allowed = _numbers_in(" ".join(filter(None, (a.get("problem"), a.get("action"), a.get("result")))))
+        return _numbers_in(bullet) - allowed
+
+    drafted = _run()
+    offending = {i: _bad_numbers(i, drafted.get(i, "")) for i in range(len(answers))}
+    if any(offending.values()):
+        listed = ", ".join(sorted({n for s in offending.values() for n in s}))
+        drafted_retry = _run(
+            f"\nA previous attempt used numbers the candidate never wrote ({listed}). "
+            "Do not use any number that is not literally in that candidate's answer."
+        )
+        for i, bad in offending.items():
+            if bad:
+                drafted[i] = drafted_retry.get(i, "")
+
+    out = []
+    for i, a in enumerate(answers):
+        bullet = drafted.get(i, "")
+        if not bullet or ":" not in bullet or _bad_numbers(i, bullet):
+            label = bullet.split(":", 1)[0].strip() if ":" in bullet else ""
+            if not label or len(label) > 60 or _numbers_in(label):
+                label = "Confirmed Experience"
+            bullet = _candidate_words_bullet(label, a)
+        if bullet:
+            out.append({"role_key": a["role_key"], "requirement": a["requirement"], "bullet": bullet})
+    return out
 
 
 # section -> what kind of content that section's current_content holds

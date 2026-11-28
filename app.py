@@ -47,7 +47,7 @@ from job_fetcher import fetch_job_posting
 from web_research import research_team, RESEARCH_NOT_INCLUDED
 from gemini_client import (
     extract_job_posting, score_fit, draft_resume_content, apply_resume_edit,
-    draft_recruiter_outreach,
+    draft_recruiter_outreach, map_requirement_coverage, format_confirmed_bullets,
 )
 from pdf_builder import build_resume_pdf
 from recruiter_lookup import linkedin_search_links, hunter_company_contacts, hunter_find_email
@@ -197,7 +197,8 @@ def analyze():
         # score, it's a fabricated one -- refuse rather than score. Happens when
         # a URL returns real-looking page chrome (e.g. a careers page's Terms of
         # Use) while the posting itself loads via JavaScript.
-        if not (job_fields.get("minimum_requirements") or job_fields.get("preferred_qualifications")):
+        if not (job_fields.get("minimum_requirements") or job_fields.get("preferred_qualifications")
+                or job_fields.get("responsibilities")):
             return render_template(
                 "index.html",
                 fetch_failed=True,
@@ -225,13 +226,27 @@ def analyze():
         result = score_fit(master_resume, job_fields, get_master_skills(), ROLE_KEYS, brief)
         fit = result["fit_score"]
 
+        # 4. Responsibilities checklist: which posting items the master resume
+        # already shows, and a question for each one it doesn't. Optional --
+        # a failure here shouldn't cost the candidate the fit score above.
+        coverage, coverage_error = [], ""
+        try:
+            coverage = map_requirement_coverage(master_resume, job_fields, ROLE_KEYS)
+        except Exception as e:
+            coverage_error = str(e)
+
         carry_state = json.dumps({
             "job_fields": job_fields,
             "research_brief": brief,
             "posting_text": posting_text,
             "fit": fit,  # full score (not just gaps) -- edit.html uses overall_pct as the
                          # pre-edit baseline for Re-check Fit's delta
+            "coverage": coverage,
         })
+
+        role_labels = {m["role_key"]: f"{m['employer']} - {m['title']} ({m['dates']})"
+                       for m in EMPLOYMENT_META}
+        checklist = [dict(c, index=i) for i, c in enumerate(coverage) if c.get("checkable")]
 
         return render_template(
             "review.html",
@@ -242,6 +257,11 @@ def analyze():
             research=research,
             fit=fit,
             carry_state=carry_state,
+            checklist=checklist,
+            covered_count=sum(1 for c in checklist if c["covered"]),
+            coverage_error=coverage_error,
+            roles=EMPLOYMENT_META,
+            role_labels=role_labels,
         )
 
     except Exception as e:
@@ -284,17 +304,65 @@ def generate():
             instruction_parts.append(general_instructions)
         user_instructions = "\n".join(instruction_parts)
 
+        # Responsibilities checklist answers: every posting item the candidate
+        # ticked "yes, I've done this" on the review page becomes a Problem ->
+        # Action -> Result bullet under the role they picked.
+        coverage = carried.get("coverage", [])
+        meta_by_role = {m["role_key"]: m for m in EMPLOYMENT_META}
+        answers = []
+        for i, item in enumerate(coverage):
+            if not request.form.get(f"cov_{i}_yes"):
+                continue
+            role_key = request.form.get(f"cov_{i}_role", "")
+            action = request.form.get(f"cov_{i}_action", "").strip()
+            result_text = request.form.get(f"cov_{i}_result", "").strip()
+            if role_key not in meta_by_role or not (action or result_text):
+                continue
+            answers.append({
+                "requirement": item.get("text", ""),
+                "role_key": role_key,
+                "employer": meta_by_role[role_key]["employer"],
+                "title": meta_by_role[role_key]["title"],
+                "problem": request.form.get(f"cov_{i}_problem", "").strip(),
+                "action": action,
+                "result": result_text,
+            })
+        confirmed = format_confirmed_bullets(answers, job_fields) if answers else []
+        confirmed_by_role = {}
+        for c in confirmed:
+            confirmed_by_role.setdefault(c["role_key"], []).append(c["bullet"])
+
         master_resume = load_master_resume()  # already includes any previously-learned facts
         style_examples = load_style_references()
         master_skills = get_master_skills()
         master_bullets_fallback = get_master_bullets_by_employer()
-        tailored = draft_resume_content(master_resume, style_examples, job_fields, brief, ROLE_KEYS, master_skills, user_instructions)
+        tailored = draft_resume_content(master_resume, style_examples, job_fields, brief, ROLE_KEYS,
+                                        master_skills, user_instructions,
+                                        coverage_map=coverage, confirmed_bullets=confirmed_by_role)
 
         # New facts the candidate asserted via instructions this round -- trusted
         # (the human supplied them, the model didn't invent them), so persist
         # them to the living-document store for every future application.
         new_facts = tailored.get("new_facts_to_save") or []
         learned_facts_saved = save_learned_facts(new_facts, company, role_title)
+
+        # Checklist answers are candidate-supplied facts too: save them so the
+        # next posting's checklist already counts them as covered.
+        learned_facts_saved += save_learned_facts(
+            [{"category": "bullet", "employer": c["role_key"], "text": c["bullet"]} for c in confirmed],
+            company, role_title,
+        )
+
+        # Code backstop for the prompt's "include confirmed bullets verbatim"
+        # rule: a confirmed bullet the model dropped or reworded past
+        # recognition goes back in at the top of its role.
+        def _norm(s: str) -> str:
+            return re.sub(r"[^a-z0-9]", "", s.lower())[:60]
+        drafted_bullets = tailored.setdefault("experience_bullets", {})
+        for role_key, wanted in confirmed_by_role.items():
+            current = drafted_bullets.get(role_key) or []
+            present = {_norm(b) for b in current}
+            drafted_bullets[role_key] = [b for b in wanted if _norm(b) not in present] + current
 
         # Safety net for the completeness rule: pad any employer below the
         # 4-bullet floor using its real fallback bullets. Critically, the

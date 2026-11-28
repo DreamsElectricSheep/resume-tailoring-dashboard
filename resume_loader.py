@@ -216,9 +216,26 @@ def load_master_resume() -> str:
             f"Master resume at {MASTER_RESUME_PATH} exists but couldn't be read "
             f"-- it's likely open in Word (or another program) right now. Close it and retry."
         )
-    learned = load_learned_facts()
+    # Retired entries (and any active fact whose text was later retired) must
+    # not reach the model at all. They used to be appended here like any other
+    # fact, under "treat these as equally authoritative ground truth", so
+    # retiring a bullet ADDED another copy of it to what the drafter read --
+    # retirement was only honored by the fallback list in
+    # get_master_bullets_by_employer().
+    all_learned = load_learned_facts()
+    retired_texts = {f["text"] for f in all_learned
+                     if str(f.get("category", "")).startswith("retired_")}
+    learned = [f for f in all_learned
+               if not str(f.get("category", "")).startswith("retired_")
+               and f["text"] not in retired_texts]
     if learned:
-        learned_block = "\n".join(f"- ({f['category']}) {f['text']}" for f in learned)
+        # Bullets carry their employer: without it the drafter had to guess
+        # which job a learned bullet belonged to.
+        learned_block = "\n".join(
+            f"- ({f['category']}, {f['employer']}) {f['text']}" if f.get("employer")
+            else f"- ({f['category']}) {f['text']}"
+            for f in learned
+        )
         text += (
             "\n\nADDITIONALLY CONFIRMED FACTS (candidate-asserted via a past application review, "
             "not yet merged into the master resume file -- treat these as equally authoritative "

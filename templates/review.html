@@ -39,6 +39,23 @@
     .generate-btn-row { text-align: center; margin-top: 14px; }
     .notes-label { font-weight: 600; font-size: 0.8rem; color: #555; margin-top: 14px; margin-bottom: 6px; display: block; }
     textarea.notes { width: 100%; min-height: 50px; padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; font-size: 0.85rem; font-family: inherit; box-sizing: border-box; resize: vertical; background: #fcfcfc; }
+    .checklist-intro { font-size: 0.88rem; color: #444; line-height: 1.5; margin-bottom: 6px; }
+    .checklist-item { border-top: 1px solid #f0f0f0; padding: 12px 0; }
+    .item-source { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; color: #888; }
+    .item-text { font-weight: 600; font-size: 0.92rem; margin-top: 2px; }
+    .checklist-item.covered .status { color: #1a7a3c; }
+    .evidence { font-size: 0.84rem; color: #1a7a3c; margin-top: 4px; }
+    .question { font-size: 0.88rem; color: #333; margin-top: 6px; }
+    .yes-label { display: inline-flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 0.88rem; cursor: pointer; }
+    .checklist-item.covered .yes-label { color: #666; font-size: 0.82rem; }
+    .answer { display: none; margin-top: 10px; padding: 12px 14px; background: #f6f8ff; border: 1px solid #dbe3ff; border-radius: 6px; }
+    .answer.open { display: block; }
+    .answer label { display: block; font-size: 0.8rem; font-weight: 600; color: #444; margin: 8px 0 4px; }
+    .answer label:first-child { margin-top: 0; }
+    .answer select, .answer textarea { width: 100%; box-sizing: border-box; font-family: inherit; font-size: 0.88rem; padding: 8px 10px; border: 1px solid #ccd; border-radius: 6px; background: white; }
+    .answer textarea { min-height: 46px; resize: vertical; }
+    .answer .field-error { border-color: #b91c1c; }
+    .answer-error { display: none; color: #b91c1c; font-size: 0.8rem; margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -73,8 +90,53 @@
         </div>
       {% endif %}
       <label class="notes-label" for="notes_gaps">Notes on the fit score / gaps above (optional)</label>
-      <textarea class="notes" name="notes_gaps" placeholder="e.g. Add a bullet addressing the legal-process gap, or explain why a gap doesn't actually apply."></textarea>
+      <textarea class="notes" name="notes_gaps" placeholder="e.g. Explain why a gap doesn't actually apply to you."></textarea>
     </div>
+
+    {% if checklist or coverage_error %}
+    <div class="card">
+      <h2>Responsibilities checklist</h2>
+      {% if coverage_error %}
+        <div class="research-unavailable"><strong>Checklist unavailable.</strong> {{ coverage_error }} You can still generate, and use the notes boxes for anything you want added.</div>
+      {% else %}
+      <div class="checklist-intro">
+        Your master resume already covers <strong>{{ covered_count }} of {{ checklist|length }}</strong> things this posting asks for.
+        For anything else you have actually done, check <strong>Yes</strong> and answer three short questions. Each answer becomes a
+        bullet (the problem, what you did, the result) under the role you pick, and is saved for every future application.
+        Leave unchecked anything you haven't done: the resume will not claim it.
+      </div>
+      {% set source_names = {'responsibility': 'Responsibility', 'minimum': 'Minimum qualification', 'preferred': 'Preferred qualification'} %}
+      {% for item in checklist %}
+      <div class="checklist-item {% if item.covered %}covered{% endif %}">
+        <div class="item-source">{{ source_names.get(item.source, item.source) }}</div>
+        <div class="item-text">{% if item.covered %}<span class="status">&#10003;</span> {% endif %}{{ item.text }}</div>
+        {% if item.covered %}
+          <div class="evidence">Covered by {{ role_labels.get(item.evidence_role, item.evidence_role) }}: {{ item.evidence }}</div>
+        {% else %}
+          <div class="question">{{ item.question }}</div>
+        {% endif %}
+        <label class="yes-label">
+          <input type="checkbox" name="cov_{{ item.index }}_yes" value="1" class="yes-box" data-target="answer-{{ item.index }}">
+          {% if item.covered %}Add another example with a measurable result{% else %}Yes, I've done this{% endif %}
+        </label>
+        <div class="answer" id="answer-{{ item.index }}">
+          <label for="cov_{{ item.index }}_role">Which role?</label>
+          <select name="cov_{{ item.index }}_role" id="cov_{{ item.index }}_role">
+            {% for m in roles %}<option value="{{ m.role_key }}">{{ m.employer }} - {{ m.title }} ({{ m.dates }})</option>{% endfor %}
+          </select>
+          <label for="cov_{{ item.index }}_problem">The problem or situation</label>
+          <textarea name="cov_{{ item.index }}_problem" id="cov_{{ item.index }}_problem" placeholder="What needed solving, or what was at risk?"></textarea>
+          <label for="cov_{{ item.index }}_action">What you did</label>
+          <textarea name="cov_{{ item.index }}_action" id="cov_{{ item.index }}_action" class="req-action" placeholder="The specific steps you took."></textarea>
+          <label for="cov_{{ item.index }}_result">The result, with a number if you have one</label>
+          <textarea name="cov_{{ item.index }}_result" id="cov_{{ item.index }}_result" class="req-result" placeholder="e.g. {{ item.result_hint or 'cut turnaround 40%, 12 assessments a month, $2M in losses avoided' }}"></textarea>
+          <div class="answer-error">Fill in what you did or the result, or uncheck this item.</div>
+        </div>
+      </div>
+      {% endfor %}
+      {% endif %}
+    </div>
+    {% endif %}
 
     <div class="card">
       <h2>Team research brief</h2>
@@ -101,6 +163,9 @@
         <tr><td>Role</td><td>{{ job_fields.role_title }}</td></tr>
         <tr><td>Seniority</td><td>{{ job_fields.seniority or '-' }}</td></tr>
         <tr><td>Location</td><td>{{ job_fields.location or '-' }}</td></tr>
+        {% if job_fields.responsibilities %}
+        <tr><td>Responsibilities</td><td>{{ job_fields.responsibilities | join('; ') }}</td></tr>
+        {% endif %}
         <tr><td>Minimum requirements</td><td>{{ job_fields.minimum_requirements | join(', ') }}</td></tr>
         {% if job_fields.preferred_qualifications %}
         <tr><td>Preferred qualifications</td><td>{{ job_fields.preferred_qualifications | join(', ') }}</td></tr>
@@ -133,6 +198,35 @@
   <script>
     // New tab, so following a suggestion can't lose the notes typed on this page.
     document.querySelectorAll('.search-suggestions a').forEach(function (a) { a.target = '_blank'; });
+
+    // Checklist: a ticked "Yes" opens its answer fields. Runs on load too, so a
+    // box the browser restores as checked (Back button) shows its fields.
+    document.querySelectorAll('.yes-box').forEach(function (box) {
+      var panel = document.getElementById(box.dataset.target);
+      function sync() { panel.classList.toggle('open', box.checked); }
+      box.addEventListener('change', sync);
+      sync();
+    });
+
+    // A ticked item with nothing in "what you did" or "result" would be dropped
+    // silently server-side, so stop the submit and point at it instead.
+    document.querySelector('form').addEventListener('submit', function (e) {
+      var firstBad = null;
+      document.querySelectorAll('.yes-box').forEach(function (box) {
+        var panel = document.getElementById(box.dataset.target);
+        var action = panel.querySelector('.req-action');
+        var result = panel.querySelector('.req-result');
+        var bad = box.checked && !action.value.trim() && !result.value.trim();
+        panel.querySelector('.answer-error').style.display = bad ? 'block' : 'none';
+        action.classList.toggle('field-error', bad);
+        result.classList.toggle('field-error', bad);
+        if (bad && !firstBad) firstBad = panel;
+      });
+      if (firstBad) {
+        e.preventDefault();
+        firstBad.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
   </script>
 </body>
 </html>
