@@ -6,9 +6,16 @@ application resume: centered header block, centered bold ALL-CAPS section
 headers with a black bottom rule, "EMPLOYER  |  dates" on one line with an
 italic title beneath, and bold-label bullets ("Short Label: description.").
 
-Real Calibri (regular/bold/italic/bold-italic) is embedded from the Windows
-Fonts folder for an exact font match -- reportlab's built-in fonts don't
-include Calibri.
+Real Calibri (regular/bold/italic/bold-italic) is embedded for an exact font
+match -- reportlab's built-in fonts don't include Calibri. Resolved from
+wherever the current OS actually keeps its Windows Fonts folder: native
+Windows, or (for the Beelink specifically, a Windows host running WSL2) the
+same folder mounted through at /mnt/c/Windows/Fonts -- WSL2 is still the same
+Windows install underneath, the font is really there, just at a different
+path. If neither location has it (e.g. a deployment with no Windows host at
+all), falls back to reportlab's built-in Helvetica rather than crashing PDF
+generation outright -- a real, ATS-compliant resume in the wrong font beats
+no resume.
 """
 
 from pathlib import Path
@@ -22,22 +29,42 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable, KeepTogether
 
-_FONTS_DIR = Path(r"C:\Windows\Fonts")
+_FONT_DIR_CANDIDATES = [
+    Path(r"C:\Windows\Fonts"),      # native Windows
+    Path("/mnt/c/Windows/Fonts"),   # WSL2 -- same Windows install, mounted through
+]
 _FONT_REGISTERED = False
+# Resolved once by _ensure_fonts() -- build_resume_pdf() reads these instead
+# of hardcoding "Calibri"/"Calibri-Bold" literals, so the Helvetica fallback
+# doesn't need every style definition to change too.
+FONT_NORMAL = FONT_BOLD = FONT_ITALIC = FONT_BOLDITALIC = None
 
 
 def _ensure_fonts():
-    global _FONT_REGISTERED
+    global _FONT_REGISTERED, FONT_NORMAL, FONT_BOLD, FONT_ITALIC, FONT_BOLDITALIC
     if _FONT_REGISTERED:
         return
-    pdfmetrics.registerFont(TTFont("Calibri", str(_FONTS_DIR / "calibri.ttf")))
-    pdfmetrics.registerFont(TTFont("Calibri-Bold", str(_FONTS_DIR / "calibrib.ttf")))
-    pdfmetrics.registerFont(TTFont("Calibri-Italic", str(_FONTS_DIR / "calibrii.ttf")))
-    pdfmetrics.registerFont(TTFont("Calibri-BoldItalic", str(_FONTS_DIR / "calibriz.ttf")))
-    pdfmetrics.registerFontFamily(
-        "Calibri", normal="Calibri", bold="Calibri-Bold",
-        italic="Calibri-Italic", boldItalic="Calibri-BoldItalic",
+
+    fonts_dir = next(
+        (d for d in _FONT_DIR_CANDIDATES if (d / "calibri.ttf").is_file()), None
     )
+
+    if fonts_dir is not None:
+        pdfmetrics.registerFont(TTFont("Calibri", str(fonts_dir / "calibri.ttf")))
+        pdfmetrics.registerFont(TTFont("Calibri-Bold", str(fonts_dir / "calibrib.ttf")))
+        pdfmetrics.registerFont(TTFont("Calibri-Italic", str(fonts_dir / "calibrii.ttf")))
+        pdfmetrics.registerFont(TTFont("Calibri-BoldItalic", str(fonts_dir / "calibriz.ttf")))
+        pdfmetrics.registerFontFamily(
+            "Calibri", normal="Calibri", bold="Calibri-Bold",
+            italic="Calibri-Italic", boldItalic="Calibri-BoldItalic",
+        )
+        FONT_NORMAL, FONT_BOLD = "Calibri", "Calibri-Bold"
+        FONT_ITALIC, FONT_BOLDITALIC = "Calibri-Italic", "Calibri-BoldItalic"
+    else:
+        # Standard-14 PDF fonts -- always available, no registerFont() needed.
+        FONT_NORMAL, FONT_BOLD = "Helvetica", "Helvetica-Bold"
+        FONT_ITALIC, FONT_BOLDITALIC = "Helvetica-Oblique", "Helvetica-BoldOblique"
+
     _FONT_REGISTERED = True
 
 
@@ -72,16 +99,16 @@ def build_resume_pdf(state: dict, output_path: Path):
                                    textColor=black),
         "summary": ParagraphStyle("summary", fontName="Calibri", fontSize=10.5,
                                    alignment=TA_LEFT, spaceBefore=2, spaceAfter=2,
-                                   leading=12.5),
+                                   leading=13.15),
         "employer": ParagraphStyle("employer", fontName="Calibri", fontSize=10.5,
                                     alignment=TA_LEFT, spaceBefore=3, spaceAfter=0),
         "title": ParagraphStyle("title", fontName="Calibri-Italic", fontSize=10,
                                  alignment=TA_LEFT, spaceBefore=0, spaceAfter=1),
         "bullet": ParagraphStyle("bullet", fontName="Calibri", fontSize=10.5,
-                                  alignment=TA_LEFT, spaceBefore=0.75, leading=12,
+                                  alignment=TA_LEFT, spaceBefore=0.75, leading=12.65,
                                   leftIndent=14, firstLineIndent=-14),
         "edu": ParagraphStyle("edu", fontName="Calibri", fontSize=9.5,
-                               alignment=TA_LEFT, spaceBefore=1.5, leading=11.5),
+                               alignment=TA_LEFT, spaceBefore=1.5, leading=12.15),
     }
 
     def section_header(text: str):
@@ -91,7 +118,17 @@ def build_resume_pdf(state: dict, output_path: Path):
         ]
 
     def bullet(text: str):
-        return Paragraph(f"•  {_labeled_bullet_html(text)}", styles["bullet"])
+        # KeepTogether around a SINGLE paragraph (not a list of several, like
+        # the header/title grouping below) is a standard reportlab idiom for
+        # "this one flowable must render as a unit" -- without it, a bullet
+        # that's a couple lines long can have reportlab split it mid-sentence
+        # across a page break if it lands right at the boundary (verified:
+        # Paragraph.split() will cut a 3-line bullet into "2 lines here, 1
+        # line on the next page" when the remaining space allows exactly
+        # that). Resume convention is clear that a bullet should never break
+        # mid-sentence, even though a job's bullet LIST breaking across a
+        # page (different bullets on different pages) is normal and fine.
+        return KeepTogether(Paragraph(f"•  {_labeled_bullet_html(text)}", styles["bullet"]))
 
     story = []
     contact = state["contact"]
@@ -111,19 +148,30 @@ def build_resume_pdf(state: dict, output_path: Path):
 
     story += section_header("Professional Experience")
     for job in state["experience"]:
-        # Each employer's header/title/bullets move to the next page as one
-        # unit rather than splitting mid-entry (e.g. header + one bullet
-        # stranded at the bottom of a page, rest on the next).
-        job_flowables = [Paragraph(
+        # Header + title + the FIRST bullet are glued together with
+        # KeepTogether -- a header/title with literally zero bullets under
+        # it on the page it lands on looks just as broken as a fully bare
+        # header would. (Verified: gluing only header+title still let every
+        # bullet get pushed to the next page as a separate group, leaving
+        # "Employer | dates" / "Title" dangling alone at the bottom of a
+        # page with nothing under it -- not actually fixed, just moved one
+        # line later.) Every bullet AFTER the first is deliberately left OUT
+        # of this group so it can still flow/split across a further page
+        # break on its own -- only the header needs an anchor bullet, not
+        # the entire list, or the original big-gap problem comes back.
+        header_flowables = [Paragraph(
             f"<b>{_escape(job['employer'])}</b>  |  {_escape(job['dates'])}",
             styles["employer"],
         )]
         if job.get("title"):
-            job_flowables.append(Paragraph(_escape(job["title"]), styles["title"]))
-        for b in job["bullets"]:
-            if b.strip():
-                job_flowables.append(bullet(b))
-        story.append(KeepTogether(job_flowables))
+            header_flowables.append(Paragraph(_escape(job["title"]), styles["title"]))
+        remaining_bullets = [b for b in job["bullets"] if b.strip()]
+        if remaining_bullets:
+            first_bullet_text = remaining_bullets.pop(0)
+            header_flowables.append(Paragraph(f"•  {_labeled_bullet_html(first_bullet_text)}", styles["bullet"]))
+        story.append(KeepTogether(header_flowables))
+        for b in remaining_bullets:
+            story.append(bullet(b))
 
     story += section_header("Skills")
     for s in state["skills"]:
@@ -144,8 +192,8 @@ def build_resume_pdf(state: dict, output_path: Path):
     doc = SimpleDocTemplate(
         str(output_path),
         pagesize=letter,
-        topMargin=0.35 * inch, bottomMargin=0.35 * inch,
-        leftMargin=0.55 * inch, rightMargin=0.55 * inch,
+        topMargin=0.25 * inch, bottomMargin=0.25 * inch,
+        leftMargin=0.4 * inch, rightMargin=0.4 * inch,
         title=f"{contact['name']} Resume",
     )
     doc.build(story)

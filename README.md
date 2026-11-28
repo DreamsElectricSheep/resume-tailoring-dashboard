@@ -32,8 +32,7 @@ everything.
 ## Autonomy boundary
 
 This drafts and scores. **It never submits an application anywhere.** Every
-run produces files on disk - a `.pdf`, a research brief, extracted job
-fields - for a human to review, edit, and send. There is no code path here
+run produces a `.pdf` on disk for a human to review, edit, and send. There is no code path here
 that emails, applies, or posts anything externally.
 
 ## Anti-fabrication design
@@ -88,13 +87,10 @@ gemini_client.extract_job_posting() ── structured extraction only:
                    mission language, possible dealbreakers
         │
         ▼
-web_research.gather_team_research_snippets() ── keyless DuckDuckGo search,
-                   a couple of targeted queries, best-effort
-        │
-        ▼
-gemini_client.research_team_brief() ── synthesizes snippets into a short,
-                   honestly-hedged brief (says "thin" when snippets are thin,
-                   doesn't pad with generic company boilerplate)
+web_research.research_team() ── Gemini + Google Search grounding. Keeps only
+                   statements the search metadata ties to a source, shown
+                   with their links on the review page. Says "research
+                   unavailable" when a search fails or never ran.
         │
         ▼
 gemini_client.score_fit() ── fit score + honest gaps ONLY. Shown on the
@@ -113,8 +109,7 @@ pdf_builder.py ── renders the (possibly hand-edited) resume to PDF via
                    for an exact match to the existing resume template
         │
         ▼
-Saved to Resume/<year>/<Company>/<Role>/<Name> Resume <year>.pdf, alongside
-the fetched job description and research brief
+Saved to Resume/<year>/<Company>/<Role>/<Name> Resume <year>.pdf
 ```
 
 ## Setup
@@ -133,11 +128,15 @@ external binary is required (reportlab is pure Python).
 
 ## Known limitations
 
-- **Web research is best-effort and keyless.** DuckDuckGo's HTML endpoint has
-  no API and no guaranteed uptime/quality - for a well-known company this
-  usually finds something relevant, but it's not a substitute for actually
-  reading the company's own engineering blog or recent press before an
-  interview. When it comes back thin, the brief says so rather than padding.
+- **Web research is best-effort and display-only.** It uses Gemini's Google
+  Search grounding on the same API key, which has its own monthly free quota.
+  For a well-known company it usually finds something relevant, but it's not a
+  substitute for reading the company's own engineering blog or recent press
+  before an interview. The model can occasionally skip searching, and
+  the review page then says research was unavailable rather than showing an
+  answer from model memory. Google's terms limit grounded results to display
+  alongside their Search Suggestions, so the brief isn't fed into fit scoring or
+  drafting: use the notes box under it to carry across anything you want used.
 - **Job fetching fails on bot-walled and JS-rendered pages** (LinkedIn in
   particular) - this is by design (no bot-detection bypass attempted here),
   and the fallback is the manual-paste textarea, not a scraping workaround.

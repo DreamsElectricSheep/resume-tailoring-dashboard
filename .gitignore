@@ -10,6 +10,9 @@ personal_data.py
 # Living-document store -- accumulates real personal facts over time
 learned_facts.json
 
+# Hunter.io responses -- real people's names and work email addresses
+recruiter_cache.json
+
 # Virtual environment -- never committed, rebuild via requirements.txt
 venv/
 

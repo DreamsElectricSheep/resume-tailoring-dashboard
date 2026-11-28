@@ -38,11 +38,127 @@
     .filepath { font-size: 0.78rem; color: #888; margin-top: 10px; word-break: break-all; }
     .back-link { display: inline-block; margin-top: 24px; color: #555; }
     h2 { font-size: 1.05rem; margin-top: 0; margin-bottom: 12px; }
+    .gaps { background: #fff8e1; border: 1px solid #f0d878; border-radius: 6px; padding: 10px 14px; margin-bottom: 10px; font-size: 0.86rem; }
+    .gaps strong { font-size: 0.86rem; }
+    .gaps ul { margin: 6px 0 0 18px; padding: 0; }
+    .fact-box { margin-bottom: 14px; }
+    .quick-add { background: #f4f6ff; border: 1px solid #dde3ff; border-radius: 6px; padding: 10px 12px; }
+    .quick-add-label { font-size: 0.78rem; color: #444; margin-bottom: 6px; font-weight: 600; }
+    .quick-add-picker { width: 100%; margin-bottom: 6px; padding: 6px 8px; border: 1px solid #c7d2fe; border-radius: 5px; font-size: 0.82rem; font-family: inherit; box-sizing: border-box; }
+    .quick-add-input { min-height: 50px; font-size: 0.85rem; }
+    .quick-add-row { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+    .quick-add-btn { padding: 7px 14px; font-size: 0.82rem; font-weight: 600; background: #3d4ed6; color: white; border: none; border-radius: 5px; cursor: pointer; }
+    .quick-add-btn:hover { background: #2f3dbb; }
+    .quick-add-btn:disabled { background: #9aa2e8; cursor: default; }
+    .quick-add-status { font-size: 0.78rem; color: #555; }
+    .fit-card { text-align: left; }
+    .score-row { display: flex; align-items: baseline; gap: 16px; margin-bottom: 4px; }
+    .score-big { font-size: 2.4rem; font-weight: 700; }
+    .score-big.high { color: #1a7a3c; }
+    .score-big.mid { color: #a16207; }
+    .score-big.low { color: #b91c1c; }
+    .fit-delta { font-size: 0.85rem; font-weight: 600; color: #666; margin-top: 2px; }
+    .fit-delta.up { color: #1a7a3c; }
+    .fit-delta.down { color: #b91c1c; }
+    .dim-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #f0f0f0; }
+    .dim-name { font-weight: 600; }
+    .dim-reasoning { color: #555; font-size: 0.88rem; margin-top: 2px; }
+    .dim-score { font-weight: 600; white-space: nowrap; margin-left: 12px; }
+    .fit-actions { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+    .recheck-btn { padding: 9px 18px; font-size: 0.88rem; font-weight: 600; background: #1a1a1a; color: white; border: none; border-radius: 6px; cursor: pointer; }
+    .recheck-btn:hover { background: #333; }
+    .recheck-btn:disabled { background: #999; cursor: default; }
+    .recheck-status { font-size: 0.82rem; color: #555; }
+    .fit-note { font-size: 0.78rem; color: #888; margin-top: 10px; }
+    .outreach-card h3 { font-size: 0.92rem; margin: 18px 0 8px; }
+    .outreach-card h3:first-of-type { margin-top: 4px; }
+    .outreach-intro { font-size: 0.86rem; color: #555; margin-bottom: 6px; }
+    .outreach-status { font-size: 0.86rem; color: #555; }
+    .outreach-links { margin: 0 0 6px 18px; padding: 0; font-size: 0.88rem; }
+    .outreach-links li { margin-bottom: 3px; }
+    .contact-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #f0f0f0; font-size: 0.86rem; }
+    .contact-row:last-child { border-bottom: none; }
+    .contact-meta { color: #666; font-size: 0.8rem; }
+    .use-btn, .copy-btn, .lookup-btn { padding: 5px 11px; font-size: 0.78rem; font-weight: 600; background: #eef2ff; color: #1a1a1a; border: 1px solid #c7d2fe; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+    .use-btn:hover, .copy-btn:hover, .lookup-btn:hover { background: #dde3ff; }
+    .lookup-btn:disabled { color: #999; cursor: default; }
+    .name-row { display: flex; gap: 10px; margin-bottom: 8px; }
+    .email-result { font-size: 0.9rem; margin-bottom: 4px; }
+    .email-result strong { font-family: Consolas, monospace; font-size: 0.92rem; }
+    .draft-label { display: flex; justify-content: space-between; align-items: center; margin: 10px 0 4px; font-weight: 600; font-size: 0.85rem; }
+    textarea.outreach-email { min-height: 230px; }
+    textarea.outreach-note { min-height: 70px; }
+    .char-count { font-weight: 400; font-size: 0.78rem; color: #666; margin-left: 8px; }
+    .char-count.over { color: #b91c1c; font-weight: 600; }
+    .outreach-warnings { background: #fff8e1; border: 1px solid #f0d878; color: #7a5c00; border-radius: 6px; padding: 8px 12px; font-size: 0.84rem; margin-top: 10px; }
+    .outreach-warnings ul { margin: 4px 0 0 18px; padding: 0; }
+    .evidence { font-size: 0.78rem; color: #888; margin-top: 6px; }
   </style>
 </head>
 <body>
+  {% macro fact_box(gaps, section, target_field, picker_options=None) %}
+    <div class="fact-box">
+      {% if gaps %}
+        <div class="gaps">
+          <strong>Gap{{ 's' if gaps|length > 1 else '' }} to consider addressing here</strong>
+          <ul>
+            {% for g in gaps %}<li>{{ g }}</li>{% endfor %}
+          </ul>
+        </div>
+      {% endif %}
+      <div class="quick-add">
+        <div class="quick-add-label">Tell it what to change -- remove a bullet, reword one, or describe what you did and it'll add it. It can pull real details from your master resume too, not just what you type here.</div>
+        {% if picker_options %}
+          <select class="quick-add-picker">
+            {% for opt in picker_options %}
+              <option value="{{ opt.section }}" data-target="{{ opt.target }}">{{ opt.label }}</option>
+            {% endfor %}
+          </select>
+        {% endif %}
+        <textarea class="quick-add-input" placeholder="e.g. Remove the bullet about assessing threat actors and add one about the automation I built: it cut review time from 3 hours to 20 minutes."></textarea>
+        <div class="quick-add-row">
+          <button type="button" class="quick-add-btn" data-section="{{ section }}" data-target="{{ target_field }}">Apply Edit</button>
+          <span class="quick-add-status"></span>
+        </div>
+      </div>
+    </div>
+  {% endmacro %}
+
+  {% set general_picker_options = [{'section': 'summary', 'target': 'summary', 'label': 'Professional Summary'}] %}
+  {% for job in experience %}
+    {% set _ = general_picker_options.append({'section': job.role_key, 'target': 'bullets_' ~ loop.index0, 'label': job.employer}) %}
+  {% endfor %}
+  {% set _ = general_picker_options.append({'section': 'skills', 'target': 'skills', 'label': 'Skills'}) %}
+  {% set _ = general_picker_options.append({'section': 'education', 'target': 'education', 'label': 'Education & Certifications'}) %}
+
   <h1>{{ company }}{% if team %} - {{ team }}{% endif %}</h1>
   <div class="subtitle">{{ role_title }} - edit anything below, then Generate PDF</div>
+
+  <div class="card fit-card">
+    <div class="score-row">
+      <div class="score-big {% if initial_fit.overall_pct | default(0) >= 70 %}high{% elif initial_fit.overall_pct | default(0) >= 45 %}mid{% else %}low{% endif %}" id="fitScoreBig">{{ initial_fit.overall_pct | default(0) }}%</div>
+      <div>
+        <div>overall fit</div>
+        <div class="fit-delta" id="fitDelta"></div>
+      </div>
+    </div>
+    <div id="fitDimensions">
+      {% for dim in initial_fit.dimensions | default([]) %}
+        <div class="dim-row">
+          <div>
+            <div class="dim-name">{{ dim.name }}</div>
+            <div class="dim-reasoning">{{ dim.reasoning }}</div>
+          </div>
+          <div class="dim-score">{{ dim.score_pct }}%</div>
+        </div>
+      {% endfor %}
+    </div>
+    <div class="fit-actions">
+      <button type="button" class="recheck-btn" id="recheckFitBtn">Re-check Fit</button>
+      <span class="recheck-status" id="recheckStatus"></span>
+    </div>
+    <div class="fit-note">This is from before you started editing, screened against your full master resume. Click Re-check Fit any time to see how your edits above have changed it for this specific draft.</div>
+  </div>
 
   {% if just_saved %}
     <div class="saved-banner">✓ Saved - {{ resume_filename }} has been rebuilt from what's below.</div>
@@ -58,11 +174,48 @@
   {% if instruction_notes %}
     <div class="notes-banner">⚠ Couldn't act on part of your instructions: {{ instruction_notes }}</div>
   {% endif %}
+  {% if just_saved %}
+    <div class="card outreach-card" id="outreachCard">
+      <h2>Reach the recruiter directly</h2>
+      <div class="outreach-intro">After you apply through the portal, send one short note to the person who'll actually read it. Three lines, no attachments.</div>
+      <div class="outreach-status" id="outreachStatus">Drafting your note and looking up who to send it to...</div>
+      <div id="outreachBody" style="display: none;">
+        <h3>1. Find the person</h3>
+        <ul class="outreach-links" id="outreachLinks"></ul>
+        <div class="hint">Opens LinkedIn in your browser. Set the "Current company" filter, and look for whoever recruits for this function.</div>
+        <div id="hunterContacts"></div>
+
+        <h3>2. Get their email</h3>
+        <div class="name-row">
+          <input type="text" id="recruiterFirst" placeholder="First name">
+          <input type="text" id="recruiterLast" placeholder="Last name">
+          <button type="button" class="lookup-btn" id="lookupEmailBtn" style="display: none;">Look up exact email</button>
+        </div>
+        <div class="email-result" id="emailResult"></div>
+        <div class="hint" id="emailHint"></div>
+
+        <h3>3. Send this</h3>
+        <div class="draft-label"><span>Subject</span><button type="button" class="copy-btn" data-copy="outreachSubject">Copy</button></div>
+        <input type="text" id="outreachSubject">
+        <div class="draft-label"><span>Email</span><span><a id="mailtoLink" class="copy-btn" style="text-decoration: none;">Open in email app</a> <button type="button" class="copy-btn" data-copy="outreachEmail">Copy</button></span></div>
+        <textarea class="outreach-email" id="outreachEmail"></textarea>
+        <div class="draft-label"><span>LinkedIn note <span class="char-count" id="noteCount"></span></span><button type="button" class="copy-btn" data-copy="outreachNote">Copy</button></div>
+        <textarea class="outreach-note" id="outreachNote"></textarea>
+        <div class="evidence" id="outreachEvidence"></div>
+        <div id="outreachWarnings"></div>
+      </div>
+    </div>
+  {% endif %}
+  {{ fact_box(gaps_by_section.get('general'), '', '', general_picker_options) }}
 
   <form method="POST" action="/generate-pdf">
     <input type="hidden" name="company" value="{{ company }}">
     <input type="hidden" name="team" value="{{ team or '' }}">
     <input type="hidden" name="role_title" value="{{ role_title }}">
+    <input type="hidden" name="gaps_json" value="{{ gaps_json }}">
+    <input type="hidden" name="job_fields_json" value="{{ job_fields_json }}">
+    <input type="hidden" name="research_brief" value="{{ research_brief }}">
+    <input type="hidden" name="initial_fit_json" value="{{ initial_fit_json }}">
 
     <div class="card">
       <h2>Contact</h2>
@@ -78,6 +231,7 @@
 
     <div class="card">
       <h2>Professional Summary</h2>
+      {{ fact_box(gaps_by_section.get('summary'), 'summary', 'summary') }}
       <textarea class="summary" name="summary">{{ summary }}</textarea>
     </div>
 
@@ -85,6 +239,7 @@
       <h2>Professional Experience</h2>
       {% for job in experience %}
         <div class="employer-block">
+          {{ fact_box(gaps_by_section.get(job.role_key), job.role_key, 'bullets_' ~ loop.index0) }}
           <div class="employer-row">
             <input type="text" name="employer_{{ loop.index0 }}" value="{{ job.employer }}" placeholder="Employer">
             <input type="text" name="dates_{{ loop.index0 }}" value="{{ job.dates }}" placeholder="Dates">
@@ -99,6 +254,7 @@
 
     <div class="card">
       <h2>Skills</h2>
+      {{ fact_box(gaps_by_section.get('skills'), 'skills', 'skills') }}
       <textarea class="skills" name="skills">{{ skills | join('\n') }}</textarea>
       <input type="hidden" name="orig_skills" value="{{ skills | join('\n') }}">
       <div class="hint">One labeled grouping per line, format "Label: comma, separated, items."</div>
@@ -106,6 +262,7 @@
 
     <div class="card">
       <h2>Education &amp; Certifications</h2>
+      {{ fact_box(gaps_by_section.get('education'), 'education', 'education') }}
       <textarea class="education" name="education">{{ education | join('\n') }}</textarea>
       <input type="hidden" name="orig_education" value="{{ education | join('\n') }}">
       <div class="hint">One entry per line.</div>
@@ -129,5 +286,310 @@
   </form>
 
   <a class="back-link" href="/">&larr; Draft another</a>
+
+  <script>
+    document.querySelectorAll('.fact-box').forEach(function (box) {
+      var btn = box.querySelector('.quick-add-btn');
+      var input = box.querySelector('.quick-add-input');
+      var status = box.querySelector('.quick-add-status');
+      var picker = box.querySelector('.quick-add-picker');
+
+      btn.addEventListener('click', function () {
+        var instruction = input.value.trim();
+        if (!instruction) { status.textContent = 'Type something first.'; return; }
+
+        var section = btn.dataset.section;
+        var targetName = btn.dataset.target;
+        if (picker) {
+          var opt = picker.options[picker.selectedIndex];
+          section = opt.value;
+          targetName = opt.dataset.target;
+        }
+        var targetField = document.querySelector('[name="' + targetName + '"]');
+        if (!targetField) { status.textContent = 'Could not find that field.'; return; }
+
+        btn.disabled = true;
+        status.textContent = 'Applying...';
+        var body = new URLSearchParams({
+          section: section,
+          current_content: targetField.value,
+          instruction: instruction,
+          job_fields_json: document.querySelector('input[name="job_fields_json"]').value,
+          company: document.querySelector('input[name="company"]').value,
+          role_title: document.querySelector('input[name="role_title"]').value
+        });
+        fetch('/edit_section', { method: 'POST', body: body })
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.error) { status.textContent = 'Error: ' + data.error; return; }
+            targetField.value = data.updated_content;
+            input.value = '';
+            var note = data.note ? ' -- ' + data.note : '';
+            var retiredNote = data.retired_count
+              ? ' (' + data.retired_count + (data.retired_count === 1 ? ' line' : ' lines') + ' retired from your master resume for good)'
+              : '';
+            status.textContent = targetName === 'summary'
+              ? 'Updated ✓ (summary is prose, not auto-saved -- copy it in by hand if you want to keep it for future applications)' + note
+              : 'Updated ✓ new lines will be saved to your master resume when you click Generate PDF' + retiredNote + note;
+          })
+          .catch(function (e) { status.textContent = 'Error: ' + e.message; })
+          .finally(function () { btn.disabled = false; });
+      });
+    });
+
+    (function () {
+      var scoreBig = document.getElementById('fitScoreBig');
+      var deltaEl = document.getElementById('fitDelta');
+      var dimensionsEl = document.getElementById('fitDimensions');
+      var btn = document.getElementById('recheckFitBtn');
+      var status = document.getElementById('recheckStatus');
+      var form = document.querySelector('form');
+
+      var lastScore = {{ (initial_fit.overall_pct | default(0)) | tojson }};
+      var isFirstCheck = true;
+
+      function scoreClass(pct) {
+        if (pct >= 70) return 'high';
+        if (pct >= 45) return 'mid';
+        return 'low';
+      }
+
+      function renderDimensions(dims) {
+        dimensionsEl.innerHTML = '';
+        dims.forEach(function (dim) {
+          var row = document.createElement('div');
+          row.className = 'dim-row';
+          var left = document.createElement('div');
+          var name = document.createElement('div');
+          name.className = 'dim-name';
+          name.textContent = dim.name;
+          var reasoning = document.createElement('div');
+          reasoning.className = 'dim-reasoning';
+          reasoning.textContent = dim.reasoning;
+          left.appendChild(name);
+          left.appendChild(reasoning);
+          var score = document.createElement('div');
+          score.className = 'dim-score';
+          score.textContent = dim.score_pct + '%';
+          row.appendChild(left);
+          row.appendChild(score);
+          dimensionsEl.appendChild(row);
+        });
+      }
+
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        status.textContent = 'Re-checking against your current draft...';
+        fetch('/recheck_fit', { method: 'POST', body: new FormData(form) })
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.error) { status.textContent = 'Error: ' + data.error; return; }
+            var fit = data.fit;
+            var diff = Math.round((fit.overall_pct - lastScore) * 10) / 10;
+            var sign = diff > 0 ? '+' : '';
+            var vsLabel = isFirstCheck ? 'vs. before you started editing' : 'vs. your last check';
+            deltaEl.textContent = diff === 0 ? ('No change ' + vsLabel) : (sign + diff + '% ' + vsLabel);
+            deltaEl.className = 'fit-delta' + (diff > 0 ? ' up' : diff < 0 ? ' down' : '');
+            scoreBig.textContent = fit.overall_pct + '%';
+            scoreBig.className = 'score-big ' + scoreClass(fit.overall_pct);
+            renderDimensions(fit.dimensions || []);
+            lastScore = fit.overall_pct;
+            isFirstCheck = false;
+            status.textContent = '';
+          })
+          .catch(function (e) { status.textContent = 'Error: ' + e.message; })
+          .finally(function () { btn.disabled = false; });
+      });
+    })();
+
+    {% if just_saved %}
+    (function () {
+      var form = document.querySelector('form');
+      var statusEl = document.getElementById('outreachStatus');
+      var bodyEl = document.getElementById('outreachBody');
+      var linksEl = document.getElementById('outreachLinks');
+      var contactsEl = document.getElementById('hunterContacts');
+      var firstEl = document.getElementById('recruiterFirst');
+      var lastEl = document.getElementById('recruiterLast');
+      var lookupBtn = document.getElementById('lookupEmailBtn');
+      var emailResult = document.getElementById('emailResult');
+      var emailHint = document.getElementById('emailHint');
+      var subjectEl = document.getElementById('outreachSubject');
+      var emailEl = document.getElementById('outreachEmail');
+      var noteEl = document.getElementById('outreachNote');
+      var noteCount = document.getElementById('noteCount');
+      var mailtoLink = document.getElementById('mailtoLink');
+      var NOTE_LIMIT = 200;
+
+      var templates = { email: '', note: '' };
+      var edited = { email: false, note: false };  // a hand-edited draft is never overwritten by a name change
+      var hunter = {};
+      var foundEmail = '';  // an exact address from Hunter beats the pattern guess
+
+      function el(tag, text, cls) {
+        var e = document.createElement(tag);
+        if (text) e.textContent = text;
+        if (cls) e.className = cls;
+        return e;
+      }
+
+      function slug(s) {
+        return s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9-]/g, '');
+      }
+
+      function patternEmail() {
+        var f = slug(firstEl.value), l = slug(lastEl.value);
+        if (!hunter.pattern || !hunter.domain || !f || !l) return '';
+        return hunter.pattern.replace('{first}', f).replace('{last}', l)
+          .replace('{f}', f[0]).replace('{l}', l[0]) + '@' + hunter.domain;
+      }
+
+      function render() {
+        var greetingName = firstEl.value.trim() || 'there';
+        if (!edited.email) emailEl.value = templates.email.split('{first_name}').join(greetingName);
+        if (!edited.note) noteEl.value = templates.note.split('{first_name}').join(greetingName);
+        noteCount.textContent = noteEl.value.length + ' / ' + NOTE_LIMIT;
+        noteCount.className = 'char-count' + (noteEl.value.length > NOTE_LIMIT ? ' over' : '');
+
+        var addr = foundEmail || patternEmail();
+        emailResult.textContent = '';
+        if (addr) {
+          emailResult.appendChild(document.createTextNode(foundEmail ? 'Email: ' : 'Likely email (from their format): '));
+          emailResult.appendChild(el('strong', addr));
+        }
+        mailtoLink.href = 'mailto:' + addr + '?subject=' + encodeURIComponent(subjectEl.value) +
+          '&body=' + encodeURIComponent(emailEl.value);
+      }
+
+      function setHint() {
+        if (!hunter.enabled) {
+          emailHint.textContent = 'Add a free Hunter.io API key to .env as HUNTER_API_KEY and this fills in the ' +
+            "company's real email format and can look up exact addresses. Until then, send the LinkedIn note in step 3.";
+        } else if (hunter.error) {
+          emailHint.textContent = hunter.error;
+        } else if (hunter.pattern) {
+          emailHint.textContent = 'Hunter matched ' + (hunter.organization || 'this company') + ' to ' + hunter.domain +
+            '; their usual format is ' + hunter.pattern + '@' + hunter.domain +
+            '. A format guess can bounce, so use Look up exact email before sending.';
+        } else {
+          emailHint.textContent = 'Hunter matched ' + (hunter.organization || 'this company') + ' to ' +
+            (hunter.domain || 'no domain') + ' but has no address format on record. Try Look up exact email.';
+        }
+      }
+
+      function renderContacts() {
+        var contacts = hunter.contacts || [];
+        if (!contacts.length) return;
+        contactsEl.appendChild(el('div', 'People Hunter has on record in HR/recruiting at ' +
+          (hunter.organization || hunter.domain) + ". Records go stale, so confirm on LinkedIn they're still there:", 'hint'));
+        contacts.forEach(function (c) {
+          var row = el('div', null, 'contact-row');
+          var left = el('div');
+          left.appendChild(el('div', c.first_name + ' ' + c.last_name));
+          left.appendChild(el('div', [c.position, c.email, c.confidence != null ? c.confidence + '% confidence' : '']
+            .filter(Boolean).join(' · '), 'contact-meta'));
+          var use = el('button', 'Use', 'use-btn');
+          use.type = 'button';
+          use.addEventListener('click', function () {
+            firstEl.value = c.first_name;
+            lastEl.value = c.last_name;
+            foundEmail = c.email;
+            render();
+          });
+          row.appendChild(left);
+          row.appendChild(use);
+          contactsEl.appendChild(row);
+        });
+      }
+
+      [firstEl, lastEl].forEach(function (input) {
+        input.addEventListener('input', function () { foundEmail = ''; render(); });
+      });
+      emailEl.addEventListener('input', function () { edited.email = true; render(); });
+      noteEl.addEventListener('input', function () { edited.note = true; render(); });
+      subjectEl.addEventListener('input', render);
+
+      lookupBtn.addEventListener('click', function () {
+        lookupBtn.disabled = true;
+        emailHint.textContent = 'Looking up...';
+        fetch('/find_email', { method: 'POST', body: new URLSearchParams({
+          first_name: firstEl.value, last_name: lastEl.value,
+          domain: hunter.domain || '', company: form.querySelector('input[name="company"]').value
+        }) })
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.error) { emailHint.textContent = data.error; return; }
+            if (!data.email) { emailHint.textContent = "Hunter couldn't find an address for that name."; return; }
+            foundEmail = data.email;
+            emailHint.textContent = 'Hunter found this address (' + data.score + '% confidence' +
+              (data.verification ? ', verification: ' + data.verification : '') + ').';
+            render();
+          })
+          .catch(function (e) { emailHint.textContent = 'Error: ' + e.message; })
+          .finally(function () { lookupBtn.disabled = false; });
+      });
+
+      document.querySelectorAll('#outreachCard .copy-btn[data-copy]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var field = document.getElementById(btn.dataset.copy);
+          var done = function () {
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+          };
+          if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(field.value).then(done);
+          } else {
+            // The Beelink serves plain http, where navigator.clipboard doesn't exist.
+            field.select();
+            document.execCommand('copy');
+            done();
+          }
+        });
+      });
+
+      fetch('/recruiter_outreach', { method: 'POST', body: new FormData(form) })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          (data.links || []).forEach(function (l) {
+            var li = el('li');
+            var a = el('a', l.label);
+            a.href = l.url;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            li.appendChild(a);
+            linksEl.appendChild(li);
+          });
+
+          hunter = data.hunter || {};
+          lookupBtn.style.display = hunter.enabled && !hunter.error ? '' : 'none';
+          setHint();
+          renderContacts();
+
+          var o = data.outreach || {};
+          templates.email = o.email_body || '';
+          templates.note = o.linkedin_note || '';
+          subjectEl.value = o.email_subject || '';
+          if (o.evidence_line) {
+            document.getElementById('outreachEvidence').textContent = 'Result it used, from your resume: ' + o.evidence_line;
+          }
+          var warnings = (o.warnings || []).slice();
+          if (data.outreach_error) warnings.push("Couldn't draft the note: " + data.outreach_error);
+          if (warnings.length) {
+            var box = el('div', null, 'outreach-warnings');
+            box.appendChild(el('strong', 'Check before sending'));
+            var ul = el('ul');
+            warnings.forEach(function (w) { ul.appendChild(el('li', w)); });
+            box.appendChild(ul);
+            document.getElementById('outreachWarnings').appendChild(box);
+          }
+
+          statusEl.style.display = 'none';
+          bodyEl.style.display = '';
+          render();
+        })
+        .catch(function (e) { statusEl.textContent = 'Error: ' + e.message; });
+    })();
+    {% endif %}
+  </script>
 </body>
 </html>

@@ -19,7 +19,11 @@
     .dim-score { font-weight: 600; white-space: nowrap; margin-left: 12px; }
     .gaps { background: #fff8e1; border-radius: 6px; padding: 10px 14px; margin-top: 12px; font-size: 0.9rem; }
     .gaps ul { margin: 6px 0 0 18px; padding: 0; }
-    .brief { white-space: pre-wrap; font-size: 0.92rem; line-height: 1.5; }
+    .brief-list { margin: 0 0 12px 18px; padding: 0; font-size: 0.92rem; line-height: 1.5; }
+    .brief-list li { margin-bottom: 6px; }
+    .brief-source { font-size: 0.8rem; color: #555; margin-left: 4px; }
+    .research-unavailable { background: #fff8e1; border: 1px solid #f0d878; color: #7a5c00; border-radius: 6px; padding: 10px 14px; font-size: 0.9rem; }
+    .research-note { font-size: 0.8rem; color: #666; margin-top: 10px; }
     .generate-btn { display: inline-block; margin-top: 4px; padding: 14px 26px; background: #1a1a1a; color: white; border: none; text-decoration: none; border-radius: 6px; font-weight: 600; font-size: 1rem; cursor: pointer; }
     .generate-btn:hover { background: #333; }
     .back-link { display: inline-block; margin-top: 24px; color: #555; }
@@ -64,7 +68,7 @@
         <div class="gaps">
           <strong>Honest gaps</strong> - things the posting wants that your resume doesn't clearly support:
           <ul>
-            {% for gap in fit.gaps %}<li>{{ gap }}</li>{% endfor %}
+            {% for gap in fit.gaps %}<li>{{ gap.text }}</li>{% endfor %}
           </ul>
         </div>
       {% endif %}
@@ -74,7 +78,17 @@
 
     <div class="card">
       <h2>Team research brief</h2>
-      <div class="brief">{{ brief }}</div>
+      {% if research.unavailable_reason %}
+      <div class="research-unavailable"><strong>Research unavailable.</strong> {{ research.unavailable_reason }}</div>
+      {% else %}
+      <ul class="brief-list">
+        {% for statement in research.statements %}
+        <li>{{ statement.text }}{% for source in statement.sources %} <a class="brief-source" href="{{ source.url }}" target="_blank" rel="noopener">{{ source.title }}</a>{% endfor %}</li>
+        {% endfor %}
+      </ul>
+      <div class="search-suggestions">{{ research.search_suggestions_html|safe }}</div>
+      <div class="research-note">From Google Search. Only statements tied to a source are shown, but a detail like a date can still be off, so open the link before relying on one. This isn't passed to scoring or drafting automatically: use the notes box to bring across anything you want used.</div>
+      {% endif %}
       <label class="notes-label" for="notes_brief">Notes on the research brief above (optional)</label>
       <textarea class="notes" name="notes_brief" placeholder="e.g. Reference this specific initiative in the summary."></textarea>
     </div>
@@ -87,7 +101,10 @@
         <tr><td>Role</td><td>{{ job_fields.role_title }}</td></tr>
         <tr><td>Seniority</td><td>{{ job_fields.seniority or '-' }}</td></tr>
         <tr><td>Location</td><td>{{ job_fields.location or '-' }}</td></tr>
-        <tr><td>Key required skills</td><td>{{ job_fields.key_required_skills | join(', ') }}</td></tr>
+        <tr><td>Minimum requirements</td><td>{{ job_fields.minimum_requirements | join(', ') }}</td></tr>
+        {% if job_fields.preferred_qualifications %}
+        <tr><td>Preferred qualifications</td><td>{{ job_fields.preferred_qualifications | join(', ') }}</td></tr>
+        {% endif %}
         {% if job_fields.red_flags_or_dealbreakers %}
         <tr><td>Possible dealbreakers</td><td>{{ job_fields.red_flags_or_dealbreakers | join(', ') }}</td></tr>
         {% endif %}
@@ -113,5 +130,9 @@
   </form>
 
   <a class="back-link" href="/">&larr; Check a different posting</a>
+  <script>
+    // New tab, so following a suggestion can't lose the notes typed on this page.
+    document.querySelectorAll('.search-suggestions a').forEach(function (a) { a.target = '_blank'; });
+  </script>
 </body>
 </html>

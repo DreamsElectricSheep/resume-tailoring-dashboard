@@ -5,9 +5,10 @@ to two roles, never a third:
   2. Drafting/synthesis GROUNDED in facts we hand it explicitly
 
 It is never allowed to invent a fact that isn't present in the master resume
-or the fetched job posting / research snippets -- the prompts below say so
-explicitly, and the fit-score reasoning is asked to cite which resume bullet
-supports each claim so a fabricated line is easy to catch on review.
+or the fetched job posting -- the prompts below say so explicitly, and the
+fit-score reasoning is asked to cite which resume bullet supports each claim
+so a fabricated line is easy to catch on review. Web research is separate:
+see web_research.py, which verifies its results against search metadata.
 """
 
 import json
@@ -35,6 +36,21 @@ NO_EM_DASH_RULE = (
     "reads most naturally for that specific spot, but never an em dash."
 )
 
+# Shared with format_new_fact() below, which does the same kind of audience-
+# aware rewording for a single candidate-supplied fact -- factored out so the
+# rule can't drift out of sync between the two prompts that need it.
+JARGON_TRANSLATION_RULE = (
+    "JARGON TRANSLATION: if a term only makes sense to someone from a specific specialized world "
+    '(e.g. a statute/order type like "2703(d) order returns", an internal system name, or an '
+    'agency-specific acronym like "TRAP-18", "BAU", "NVE", "CSAM", "BOLO") and the target posting '
+    "is OUTSIDE that world, generalize it to plain language a reader in the target industry would "
+    'recognize (e.g. "court-authorized legal process returns" instead of naming the specific order '
+    "type). Do the opposite when the posting IS in that same world -- the specific term is a "
+    "credibility signal there, keep it. This is a rewording judgment call, not a new fact -- the "
+    "action described must still be the same real thing. When in doubt, spell it out in plain "
+    "language rather than leaving a bare acronym."
+)
+
 
 def _call(prompt: str, model: str, json_mode: bool = True, temperature: float = 0.3) -> str:
     if not GEMINI_API_KEY:
@@ -48,7 +64,9 @@ def _call(prompt: str, model: str, json_mode: bool = True, temperature: float = 
     }
     if json_mode:
         body["generationConfig"]["responseMimeType"] = "application/json"
-    r = requests.post(url, params={"key": GEMINI_API_KEY}, json=body, timeout=60)
+    # The key goes in a header, not the URL: an HTTP error's text includes the
+    # URL, and app.py shows that text and the traceback on the error page.
+    r = requests.post(url, headers={"x-goog-api-key": GEMINI_API_KEY}, json=body, timeout=60)
     r.raise_for_status()
     data = r.json()
     try:
@@ -108,7 +126,24 @@ def _call_json(prompt: str, model: str, temperature: float = 0.3, max_attempts: 
 
 
 def extract_job_posting(raw_text: str) -> dict:
-    """Structured extraction only -- pulls fields out of text, invents nothing."""
+    """Structured extraction only -- pulls fields out of text, invents nothing.
+
+    minimum_requirements and preferred_qualifications are kept as SEPARATE
+    fields (not one blended "key_required_skills" list) because postings
+    themselves almost always draw this line explicitly, and score_fit()
+    needs to weight them very differently: not clearing a stated minimum bar
+    is a real problem no matter how strong the rest of the resume looks, a
+    missed preferred item is a much smaller deduction. Blending them into one
+    flat list (the original design) meant a strong showing on a handful of
+    preferred-ish items could visually crowd out a hard miss on an actual
+    minimum requirement, especially once forced through score_fit()'s fixed,
+    generic dimension categories -- verified this concretely on a real
+    posting (Stripe's Abuse Investigator) that listed "expert Python/SQL,
+    log analysis, network security, digital forensics, a CS degree" as
+    MINIMUM requirements: none of those map onto "Investigative/OSINT skill
+    match" or "Technical/AI-tooling fit," so they got smoothed over into a
+    generically-positive score instead of surfacing as the real gaps they
+    are."""
     prompt = f"""Extract structured fields from this job posting. Return ONLY JSON, no prose.
 
 If a field genuinely isn't present in the text, use null -- do not guess or invent.
@@ -119,12 +154,38 @@ Fields:
 - role_title (string)
 - seniority (string or null)
 - location (string or null)
-- key_required_skills (array of strings) -- concrete skills/tools/experience explicitly required
+- minimum_requirements (array of strings) -- the posting's stated MUST-HAVE bar to even be
+  considered: items literally labeled "required"/"minimum qualifications", or phrased as a floor
+  (a specific degree, a specific years-of-experience number, a named skill stated as required).
+  Extract close to verbatim, one distinct requirement per entry -- don't merge several requirements
+  into one entry, and don't soften or generalize the wording (e.g. keep "log analysis, network
+  security, and digital forensics" as those specific terms, not "technical security skills").
+- preferred_qualifications (array of strings) -- items the posting itself frames as preferred, a
+  plus, or nice-to-have, NOT part of the hard bar above. Same extraction rules: verbatim, one per
+  entry, don't generalize specific tool/skill names.
 - mission_or_values_language (array of strings) -- verbatim short quotes from the posting that
   express the company's stated mission/values (useful for a cover-letter-style tailored summary)
-- red_flags_or_dealbreakers (array of strings or empty array) -- anything in the posting that's a
-  hard requirement the candidate may not meet (e.g. a specific clearance, a specific degree,
-  years-of-experience floor) -- flag these plainly rather than glossing over them
+- red_flags_or_dealbreakers (array of strings or empty array) -- binary/administrative blockers
+  UNRELATED to skill or experience level that no amount of relevant experience can satisfy: a
+  specific security clearance, a citizenship/work-authorization requirement, a hard location or
+  relocation constraint. Do NOT put a degree requirement or years-of-experience floor here -- those
+  belong in minimum_requirements, since "or equivalent experience" often applies to them and they
+  need the same clearly-met/not-met scoring treatment as every other minimum requirement, not a
+  separate binary bucket.
+
+NEVER DROP AN ITEM FOR LACK OF CLEAR LABELING: many postings don't cleanly separate required from
+preferred at all -- everything sits under one soft heading like "you might thrive in this role if
+you have," "what you'll bring," or "we're looking for someone who." When a posting is written this
+way, every concrete, checkable item listed there is still a real thing to extract -- it does NOT
+become optional to capture just because the posting's own phrasing is soft. Default items with no
+clear required/preferred signal to preferred_qualifications (the safer bucket, since score_fit()
+weights it lighter rather than ignoring it) -- only promote an item to minimum_requirements when it
+has an unambiguous hard floor (a specific number like "5+ years," a specific required degree or
+credential, or explicit "required"/"must have" language). The failure mode to avoid is silently
+extracting only the one or two items that happen to have an obvious numeric floor and dropping
+everything else in that same list -- if a posting names five things you might thrive with, all five
+belong somewhere in minimum_requirements or preferred_qualifications, not just the easiest one to
+classify.
 
 JOB POSTING TEXT:
 ---
@@ -132,33 +193,6 @@ JOB POSTING TEXT:
 ---
 """
     return _call_json(prompt, MODEL_FAST)
-
-
-def research_team_brief(company: str, team: str, search_snippets: str) -> str:
-    """Synthesizes web-search snippets into a short, honest research brief.
-    Explicitly told not to invent details beyond what's in the snippets."""
-    team_part = team or "the relevant team"
-    prompt = f"""You are drafting a short research brief to help a job candidate understand the
-CURRENT state of {team_part} at {company}, based only on the search snippets below.
-
-{NO_EM_DASH_RULE}
-
-Rules:
-- Only state things actually supported by the snippets. If the snippets are thin or unrelated,
-  say so plainly instead of padding with generic company boilerplate.
-- Prioritize recent product launches, org changes, public statements, or incidents specific to
-  this team over generic "About the company" facts.
-- 4-6 bullet points, each one sentence, each citing what it's based on in brackets, e.g.
-  "Launched X in June 2026 [company blog]."
-- End with one line suggesting what a candidate could genuinely reference in a cover letter or
-  interview based on this -- only if the material actually supports something specific.
-
-SEARCH SNIPPETS:
----
-{search_snippets[:8000]}
----
-"""
-    return _strip_em_dashes(_call(prompt, MODEL_QUALITY, json_mode=False, temperature=0.4))
 
 
 def score_fit(master_resume: str, job_fields: dict, master_skills: list[str],
@@ -197,25 +231,71 @@ RESEARCH BRIEF ON THE TEAM/COMPANY:
 ---
 
 GAP-CHECKING METHOD -- do this systematically, not as a vibe-based holistic read: go through
-key_required_skills and red_flags_or_dealbreakers ONE ITEM AT A TIME. For each individual item,
-decide: does the master resume CLEARLY, EXPLICITLY support this, or not? A requirement being
-"adjacent to" or "the kind of thing someone with this background probably has" does NOT count as
-clearly met -- if the master resume doesn't state it, it's a gap, even if it seems like a minor or
-obvious one, and even if the candidate is a strong overall fit otherwise. Do not silently drop an
-item from this walk-through just because the overall fit is high. Every item that isn't clearly,
-explicitly supported goes in "gaps" -- do not omit any of them for brevity.
+minimum_requirements, preferred_qualifications, and red_flags_or_dealbreakers ONE ITEM AT A TIME.
+For each individual item, decide: does the master resume CLEARLY, EXPLICITLY support this, or not?
+A requirement being "adjacent to" or "the kind of thing someone with this background probably has"
+does NOT count as clearly met -- if the master resume doesn't state it, it's a gap, even if it seems
+like a minor or obvious one, and even if the candidate is a strong overall fit otherwise. Do not
+silently drop an item from this walk-through just because the overall fit is high. Every item that
+isn't clearly, explicitly supported goes in "gaps" -- do not omit any of them for brevity.
+
+RESOLVING AMBIGUITY -- don't round in the candidate's favor: three specific traps to watch for.
+(1) A requirement with a HIGH-BAR qualifier ("expert," "advanced," "extensive") is not satisfied by
+evidence of merely ordinary or applied use -- if the master resume shows someone used a tool as part
+of their job but doesn't show depth proportional to the claimed level, that's NOT CLEARLY MET, it's
+a gap (optionally note the lower, actually-supported level in the reasoning). (2) An "or equivalent
+experience" clause attached to a degree/credential requirement is not satisfied just because the
+candidate is accomplished elsewhere -- it requires the master resume to show something that
+plausibly, specifically substitutes for the named credential (e.g. real professional engineering
+work, formal technical training in that exact area). A personal project is weaker evidence for this
+than professional work experience -- note that distinction in your reasoning rather than treating
+them as equal. (3) If a skill-inventory entry explicitly self-describes its own depth as
+coursework-level or incidental rather than hands-on (the candidate being honest about this in their
+own data, not you inferring it), take that self-assessment at face value: it's real, but it does NOT
+clearly meet a requirement asking for "existing experience" or hands-on operational skill in that
+area -- score and gap it accordingly rather than crediting it as equivalent to a skill demonstrated
+through an actual work-history bullet. If it's a genuine close call either way, treat it as NOT
+CLEARLY MET, same as any other ambiguous item -- this section's opening rule (adjacent does not
+count as met) applies here too, not just to items with zero related evidence at all.
+
+DIMENSIONS -- derive them, don't reuse a fixed template: name 3-5 dimensions yourself based on what
+THIS SPECIFIC posting's minimum_requirements actually group into. Group closely-related
+requirements under one short label; give a requirement its own dimension rather than folding it
+into an unrelated one just to hit a target count. This matters because a fixed generic rubric
+(e.g. always scoring "Technical fit" as one bucket) lets a real gap hide behind unrelated strength
+-- a posting requiring "log analysis, network security, digital forensics" and separately
+"Python/SQL" should get TWO dimensions, not one blended "Technical fit" where strong Python
+experience visually offsets zero digital-forensics experience. Every minimum_requirement must be
+addressed by at least one dimension's reasoning.
+
+OVERALL SCORE DISCIPLINE -- minimum_requirements are the posting's stated bar to even be
+considered, not inputs to average against everything else that looks good. For each one, classify
+it clearly-met, partially-met, or not-met using the same strict standard as the gap-checking method
+above (adjacent experience is not "met," even for a strong candidate). Then:
+- If the candidate does not clearly meet more than half of the stated minimum_requirements,
+  overall_pct MUST land below 50 -- missing most of the posting's own stated floor is not a strong
+  fit, regardless of how impressive the requirements they DO meet look in isolation, and regardless
+  of mission alignment or narrative fit.
+- Only score above 70 if the candidate clearly meets nearly all minimum_requirements.
+- preferred_qualifications gaps cost meaningfully less than minimum_requirements gaps of the same
+  count -- missing several preferred items might cost 10-20 points total, not 40+.
+Strength on preferred_qualifications, mission/domain alignment, or general seniority/narrative fit
+must never be used to compensate for a genuine minimum_requirements shortfall in the overall_pct
+math -- the posting's own stated floor is a floor, not one factor among several.
 
 Return ONLY JSON with this shape:
 {{
   "fit_score": {{
     "overall_pct": <int 0-100>,
     "dimensions": [
-      {{"name": "Mission/domain alignment", "score_pct": <int>, "reasoning": "1-2 sentences, cite what supports this"}},
-      {{"name": "Investigative/OSINT skill match", "score_pct": <int>, "reasoning": "..."}},
-      {{"name": "Technical/AI-tooling fit", "score_pct": <int>, "reasoning": "..."}},
-      {{"name": "Seniority/requirements fit", "score_pct": <int>, "reasoning": "..."}}
+      {{"name": "<derived from this posting's minimum_requirements, see DIMENSIONS above>", "score_pct": <int>, "reasoning": "1-2 sentences, cite what supports this or what's missing"}}
     ],
-    "gaps": ["one entry per key_required_skills/red_flags_or_dealbreakers item that isn't clearly, explicitly supported by the master resume -- empty array only if every single item is clearly met"]
+    "gaps": [
+      {{
+        "text": "one entry per minimum_requirements/preferred_qualifications/red_flags_or_dealbreakers item that isn't clearly, explicitly met -- prefix each with 'Minimum requirement:', 'Preferred qualification:', or 'Dealbreaker:' matching which list it came from, so severity is visible at a glance. Empty array only if every single item across all three lists is clearly met.",
+        "section": "which resume section this gap would most naturally be addressed in if the candidate had evidence for it -- one of: 'summary', 'skills', 'education', exactly one of these employer names verbatim ({', '.join(employer_names)}), or 'general' if it doesn't map cleanly to any single section"
+      }}
+    ]
   }}
 }}
 """
@@ -332,13 +412,45 @@ the underlying fact doesn't support it (e.g. a one-line achievement with no clea
 in the source material shouldn't get an invented problem statement) -- but default to this structure
 whenever the master resume's phrasing supports it. Keep each bullet to one, at most two, sentences.
 
-SKILLS SELECTION: the candidate's full skill inventory is below. Select and group ONLY what's
-relevant to THIS posting -- typically 2-4 labeled groupings, not all of them. An FBI-specific
-methodology (e.g. BAU frameworks, TRAP-18) has no place on a posting that has nothing to do with
-behavioral threat assessment, even though it's a real skill the candidate has. Every specific
-skill/tool you name must come from this list -- you may recombine items into a new thematic
-grouping and label (e.g. pull just the Python/SQL/Splunk items into "Data & Automation:" for a
-technical role), but never invent a skill that isn't in the inventory:
+{JARGON_TRANSLATION_RULE} This applies to BOTH bullet rewriting and skills selection below --
+naming a specific term "for relevance" includes the specific terms themselves, not just which
+bullets or skills you pick or how you order them (e.g. "structured behavioral threat-assessment
+frameworks" instead of "TRAP-18/BAU Frameworks" when the posting is outside that world).
+
+SKILLS SELECTION: the candidate's full skill inventory is below. Select and group what's relevant
+to THIS posting -- typically 2-4 labeled groupings, not all of them -- with ONE hard exception: the
+"Languages:" grouping (e.g. "Languages: Fluent in Russian, conversational Spanish") is NEVER
+optional and must appear, verbatim, in every draft regardless of relevance to the posting. Every
+specific skill/tool you name must come from this list -- you may recombine items into a new
+thematic grouping and label (e.g. pull just the Python/SQL/Splunk items into "Data & Automation:"
+for a technical role), but never invent a skill that isn't in the inventory.
+
+SPECIFIC CONTAMINATION RISK -- watch for this exact failure: the TARGET JOB POSTING FIELDS below
+(particularly preferred_qualifications and minimum_requirements) will often name specific tools the
+posting wants (e.g. "Databricks," "PySpark," "Pandas," "Sci-kit Learn") that are NOT in the
+candidate's inventory. A tool being desirable to the posting is not evidence the candidate has it --
+do not let a tool name appearing in the posting text cause you to also output it as something the
+candidate possesses, even by association with a real, adjacent skill they do have (e.g. the
+candidate having "Python" does not make "Pandas" or "PySpark" true just because the posting lists
+them near "Python"). The posting tells you what to look for and emphasize; only the inventory below
+tells you what's actually true. If you're about to write a tool name, verify it verbatim in the
+inventory below first -- if it's not there, it doesn't go in the draft, no matter how well it would
+fit the posting.
+
+Apply the JARGON
+TRANSLATION rule above here too: an FBI-specific acronym like "TRAP-18" or "BAU Frameworks" inside a
+grouping like "Behavioral Threat Assessment (TRAP-18, BAU Frameworks, Pathway-to-Violence Analysis)"
+has no place, unexpanded, on a posting outside law-enforcement/national-security/behavioral-threat-
+assessment work -- either drop the acronyms and keep the plain-language label, or expand them into
+plain phrases, even though the parenthetical appears that way in the inventory below.
+
+An inventory entry that explicitly self-describes its depth as coursework-level or incidental
+rather than hands-on (the candidate being upfront about this in their own data) should ONLY be
+pulled into a draft when THIS posting specifically calls for that exact area -- it's not a
+default-include the way a fully-demonstrated skill is. When you do include it, phrase it at the
+depth actually supported (e.g. "coursework foundation in X" or "familiarity with X concepts")
+rather than implying hands-on operational skill -- never present it with the same confidence as a
+skill backed by an actual work-history bullet elsewhere in the master resume:
 {skills_block}
 
 Return ONLY JSON with this shape:
@@ -381,3 +493,300 @@ RESEARCH BRIEF:
 ---
 """
     return _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.4))
+
+
+# section -> what kind of content that section's current_content holds
+_FACT_SECTION_HINTS = {
+    "skills": 'SKILLS groupings, one per line, format "Label: comma, separated, items."',
+    "education": 'EDUCATION/CERTIFICATION entries, one per line, format "Name, Issuer, Month Year."',
+}
+_DEFAULT_FACT_HINT = (
+    'EXPERIENCE BULLETS, one per line, format "Short Label: description sentence(s)." following a '
+    "compact Problem -> Action -> Result narrative, same as every other bullet on this resume"
+)
+
+# Shared by both branches of apply_resume_edit() below.
+_EDIT_ANTI_FABRICATION_RULE = (
+    "ANTI-FABRICATION RULE: removing, reordering, or rewording something that's already present is "
+    "always fine -- that's editing, not fabrication. Adding brand-new content is fine in TWO cases "
+    "only: (1) the candidate supplies the actual substance directly in their instruction, or (2) "
+    "the content already exists, true, somewhere in the candidate's MASTER RESUME below, even if it "
+    "isn't in the current draft or wasn't retyped in the instruction -- pulling in a real fact the "
+    "candidate already has on record is retrieval, not invention. You may restructure either source "
+    "into house style. Never invent a metric, tool, employer, or outcome that is in NEITHER the "
+    "instruction NOR the master resume. If the instruction references something you can't actually "
+    "find in the master resume and wasn't spelled out in the instruction either, don't guess -- say "
+    "so in \"note\" instead."
+)
+
+# Line-based branch only (bullets/skills/education) -- references
+# remove_line_numbers/add_lines directly, so it doesn't apply as-is to the
+# prose summary branch (see the shorter overlap reminder inlined there).
+_EDIT_OVERLAP_RULE = (
+    "OVERLAP CHECK: before putting anything in add_lines, compare it against EVERY line in CURRENT "
+    "LINES below, not just the ones you're removing. If what you're about to add would substantially "
+    "restate the same underlying achievement or fact as a line that's already there, even worded "
+    "differently or emphasizing a different angle of it, do not add it as a separate near-duplicate "
+    "line. Instead, merge the new angle into that existing line: put that line's number in "
+    "remove_line_numbers too, and put the reworded, merged version (the old substance plus the new "
+    "emphasis, still built only from real facts) in add_lines in its place. Only use add_lines for "
+    "something that isn't already substantially represented anywhere in CURRENT LINES."
+)
+
+
+def apply_resume_edit(section: str, current_content: str, instruction: str, job_fields: dict,
+                       master_resume: str, master_skills: list[str]) -> dict:
+    """Applies the candidate's own natural-language instruction to one resume
+    section's CURRENT content (as it stands in the editor right now,
+    including any prior manual edits) and returns the section's new content.
+    Powers the prompt box on edit.html: "remove the bullet about X and add
+    my changes: ..." as a single instruction, not a separate remove step and
+    add step -- and instructions can reference real facts from the
+    candidate's history without retyping them (see
+    _EDIT_ANTI_FABRICATION_RULE), the same way draft_resume_content() treats
+    the master resume as ground truth on par with explicit instructions.
+
+    `section` is "summary", one of the keys in _FACT_SECTION_HINTS, or a
+    literal employer role_key (falls through to the bullet format) -- same
+    vocabulary score_fit() already uses to tag gaps by section.
+
+    Two different mechanisms depending on content shape:
+
+    LINE-BASED sections (bullets/skills/education) use a REMOVE-BY-NUMBER +
+    ADD-NEW-LINES patch instead of asking the model to echo the whole
+    section back verbatim -- Gemini is shown current_content as a numbered
+    list and only returns which line NUMBERS to remove and what new lines to
+    add; this function applies that patch in plain Python. This makes "don't
+    touch anything the instruction didn't mention" structurally guaranteed
+    rather than merely prompted for -- an untouched line never passes
+    through the model on its way back out, so it cannot be reworded by
+    accident.
+
+    PROSE (summary) has no such structure to exploit, so it's a normal
+    regenerate-the-paragraph call, prompted to change only what the
+    instruction addresses and leave the rest as close to its current wording
+    as possible.
+
+    Both branches also run an OVERLAP CHECK (see _EDIT_OVERLAP_RULE): a new
+    line/claim that would substantially restate something already present,
+    even reworded or emphasizing a different angle, gets merged into that
+    existing line instead of appended as a near-duplicate. This can't be a
+    mechanical dedup check the way em-dash stripping is -- catching a
+    reworded duplicate requires actually understanding both, so unlike the
+    remove/add structural guarantee above, this one is prompted for, not
+    structurally enforced.
+
+    Whatever this returns is inserted directly into the matching field on
+    edit.html -- for bullets/skills/education, that field is already diffed
+    against its original value and auto-saved to learned_facts.json on
+    Generate PDF, so this function itself never touches the living-document
+    store. It DOES report every explicitly-removed line back via
+    "removed_lines", though -- an instructed removal is a much stronger
+    signal than an ambient textarea edit, so app.py's /edit_section route
+    uses that list to retire the line from the master pool immediately (see
+    resume_loader.get_master_skills() and friends), rather than waiting for
+    Generate PDF the way additions do.
+    """
+    skills_block = "\n".join(f"- {s}" for s in master_skills)
+
+    if section == "summary":
+        prompt = f"""The candidate is editing their resume's professional summary paragraph and just
+gave you an instruction for how to change it.
+
+{NO_EM_DASH_RULE}
+
+{JARGON_TRANSLATION_RULE}
+
+Only change what the instruction actually asks about -- if it concerns one claim or sentence, leave
+the rest of the paragraph as close to its current wording as possible rather than rewriting the
+whole thing.
+
+OVERLAP CHECK: before adding a new sentence or claim, check whether the current summary already
+expresses the same underlying point, even in different words or emphasizing a different angle of
+it. If so, refine that existing part in place instead of adding a redundant sentence alongside it.
+
+{_EDIT_ANTI_FABRICATION_RULE}
+
+TARGET JOB POSTING (for wording/audience fit ONLY, never as a source of content):
+---
+{json.dumps(job_fields, indent=2)}
+---
+
+CANDIDATE'S MASTER RESUME (ground truth for any new claim not spelled out in the instruction):
+---
+{master_resume}
+---
+
+CANDIDATE'S FULL SKILL INVENTORY:
+---
+{skills_block}
+---
+
+CURRENT SUMMARY:
+---
+{current_content}
+---
+
+CANDIDATE'S INSTRUCTION:
+---
+{instruction}
+---
+
+Return ONLY JSON: {{"updated_content": "the full new summary paragraph, ready to paste in verbatim",
+"note": "empty string unless you couldn't fully act on the instruction -- explain briefly, don't guess"}}
+"""
+        result = _call_json(prompt, MODEL_QUALITY, temperature=0.15)
+        return _strip_em_dashes({
+            "updated_content": result.get("updated_content", current_content),
+            "removed_lines": [],  # prose has no line-removal concept -- see the line-based branch below
+            "note": result.get("note", ""),
+        })
+
+    hint = _FACT_SECTION_HINTS.get(section, _DEFAULT_FACT_HINT)
+    lines = [l for l in current_content.split("\n") if l.strip()]
+    numbered = "\n".join(f"{i}. {l}" for i, l in enumerate(lines, 1))
+    prompt = f"""The candidate is editing one section of their resume (currently {hint}) and just gave
+you an instruction for how to change it.
+
+{NO_EM_DASH_RULE}
+
+{JARGON_TRANSLATION_RULE}
+
+{_EDIT_ANTI_FABRICATION_RULE}
+
+{_EDIT_OVERLAP_RULE}
+
+TARGET JOB POSTING (for wording/audience fit ONLY, never as a source of content):
+---
+{json.dumps(job_fields, indent=2)}
+---
+
+CANDIDATE'S MASTER RESUME (ground truth for any new line not spelled out in the instruction):
+---
+{master_resume}
+---
+
+CANDIDATE'S FULL SKILL INVENTORY:
+---
+{skills_block}
+---
+
+CURRENT LINES (numbered for reference only -- the numbers are not part of the content itself):
+---
+{numbered}
+---
+
+CANDIDATE'S INSTRUCTION:
+---
+{instruction}
+---
+
+Return ONLY JSON:
+{{
+  "remove_line_numbers": [list of integers from the numbering above, for lines the instruction wants
+    removed -- empty array if nothing should be removed],
+  "add_lines": ["new line(s) to add, in house style, ready to paste in verbatim -- empty array if
+    the instruction is pure removal"],
+  "note": "empty string unless you couldn't fully act on the instruction -- explain briefly, don't guess"
+}}
+"""
+    result = _call_json(prompt, MODEL_QUALITY, temperature=0.15)
+    remove_set = {n for n in (result.get("remove_line_numbers") or []) if isinstance(n, int)}
+    removed_lines = [l for i, l in enumerate(lines, 1) if i in remove_set]
+    kept = [l for i, l in enumerate(lines, 1) if i not in remove_set]
+    add_lines = [l for l in (result.get("add_lines") or []) if l.strip()]
+    return _strip_em_dashes({
+        "updated_content": "\n".join(kept + add_lines),
+        # Every explicitly-removed line, verbatim -- the caller (app.py's
+        # /edit_section) uses this to retire the line from the master pool,
+        # not just drop it from this one draft. Whether the removal was pure
+        # deletion or the "remove old, add reworded replacement" half of an
+        # OVERLAP CHECK merge, the exact text being removed is real, existing
+        # content the candidate is turning off either way.
+        "removed_lines": removed_lines,
+        "note": result.get("note", ""),
+    })
+
+
+LINKEDIN_NOTE_LIMIT = 200  # free-account connection-note limit (Premium gets 300)
+_NUMBER_RE = re.compile(r"\d[\d,.]*\d|\d")
+
+
+def draft_recruiter_outreach(company: str, role_title: str, job_fields: dict,
+                             resume_text: str, candidate_name: str) -> dict:
+    """Drafts the short direct note sent to a recruiter right after applying
+    (the "Reach the recruiter" card on edit.html): just applied, the one
+    result that matters for this role, would love to be considered. No
+    attachments, no essay.
+
+    `resume_text` is the tailored draft just saved, not the master resume:
+    the note should point at what's actually on the resume they'll pull up.
+    Two code-level checks back the prompt's grounding rule, the same
+    belt-and-braces idea as _strip_em_dashes: the model copies the resume
+    line it drew from into evidence_line, and that line must exist in the
+    resume; and every number in the email or note must appear in the resume
+    (or in the company/role name, e.g. "Point72"). Failures come back as
+    warnings shown above the draft rather than silently "fixed", since the
+    candidate is the one hitting send.
+
+    "{first_name}" is left as a literal placeholder in both drafts -- the
+    candidate picks the actual person on LinkedIn, and the page fills it in.
+    """
+    prompt = f"""The candidate just applied for the role below through the normal application portal.
+They now want to send ONE short, direct note to the recruiter (or hiring manager) so their
+application actually gets read. Write it.
+
+{NO_EM_DASH_RULE}
+
+{JARGON_TRANSLATION_RULE}
+
+THE NOTE'S SHAPE (this is the whole point, keep it this tight):
+  1. They just applied for the {role_title} role.
+  2. The ONE result from their resume that matters most for this role, stated concretely.
+  3. They'd love to be considered.
+Nothing else: no attachments, no essay, no flattery, no "I hope this finds you well", no restating
+the resume, no asking for a call. Plain, confident, human.
+
+GROUNDING (non-negotiable): the result in sentence 2 must come from exactly ONE line of the TAILORED
+RESUME below -- pick the line that best answers the posting's most important minimum requirement.
+You may tighten its wording, but never add a number, scope, outcome or claim that line doesn't
+state. Copy that line verbatim into "evidence_line" so it can be checked.
+
+Return ONLY JSON:
+{{
+  "function_keyword": "1-3 word name of this role's function, for a LinkedIn people search (e.g. compliance, trust and safety, fraud)",
+  "hiring_manager_title": "the title this role reports to if the posting says so, otherwise the most likely title of the person who leads this team; a few words",
+  "evidence_line": "the single resume line sentence 2 comes from, copied verbatim",
+  "email_subject": "under 60 characters, names the role",
+  "email_body": "'Hi {{first_name}},' (keep that literal placeholder), a blank line, the three sentences as one short paragraph, a blank line, then 'Best,' and the candidate's name on the next line: {candidate_name}",
+  "linkedin_note": "the same three beats in at most {LINKEDIN_NOTE_LIMIT} characters, starting 'Hi {{first_name}},'"
+}}
+
+TARGET JOB POSTING ({company}):
+---
+{json.dumps(job_fields, indent=2)}
+---
+
+TAILORED RESUME (the version they just submitted):
+---
+{resume_text}
+---
+"""
+    result = _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.3))
+
+    warnings = []
+    evidence = (result.get("evidence_line") or "").strip()
+    if not evidence or evidence not in resume_text:
+        warnings.append("Couldn't match the result it chose to a line on your resume, so "
+                        "double-check sentence 2 before sending.")
+    known_numbers = set(_NUMBER_RE.findall(f"{resume_text} {company} {role_title}"))
+    for field, label in (("email_body", "email"), ("linkedin_note", "LinkedIn note")):
+        for n in sorted(set(_NUMBER_RE.findall(result.get(field, ""))) - known_numbers):
+            warnings.append(f"The {label} says \"{n}\", which isn't on your resume. "
+                            "Fix or remove it before sending.")
+    note_len = len(result.get("linkedin_note", "").replace("{first_name}", ""))
+    if note_len > LINKEDIN_NOTE_LIMIT - 10:  # leave room for the name that replaces the placeholder
+        warnings.append(f"The LinkedIn note is {note_len} characters before the name goes in; "
+                        f"free accounts cap notes at {LINKEDIN_NOTE_LIMIT}, so trim it.")
+    result["warnings"] = warnings
+    return result

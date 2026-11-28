@@ -44,9 +44,13 @@ from resume_loader import (
     save_learned_facts,
 )
 from job_fetcher import fetch_job_posting
-from web_research import gather_team_research_snippets
-from gemini_client import extract_job_posting, research_team_brief, score_fit, draft_resume_content
+from web_research import research_team, RESEARCH_NOT_INCLUDED
+from gemini_client import (
+    extract_job_posting, score_fit, draft_resume_content, apply_resume_edit,
+    draft_recruiter_outreach,
+)
 from pdf_builder import build_resume_pdf
+from recruiter_lookup import linkedin_search_links, hunter_company_contacts, hunter_find_email
 
 app = Flask(__name__)
 
@@ -68,11 +72,93 @@ def _out_dir_for(company: str, role_title: str) -> Path:
     return RESUME_ROOT / CURRENT_YEAR / _safe_folder_name(company) / _safe_folder_name(role_title)
 
 
+def _display_name(raw_name: str) -> str:
+    """'JANE DOE, PMP' -> 'Jane Doe'"""
+    return " ".join(w.capitalize() for w in raw_name.split(",")[0].split())
+
+
 def _resume_filename() -> str:
     """'JANE DOE, PMP' -> 'Jane Doe Resume 2026.pdf'"""
-    clean = CONTACT["name"].split(",")[0].strip()
-    clean = " ".join(w.capitalize() for w in clean.split())
-    return f"{clean} Resume {CURRENT_YEAR}.pdf"
+    return f"{_display_name(CONTACT['name'])} Resume {CURRENT_YEAR}.pdf"
+
+
+def _ensure_languages_included(skills: list, master_skills: list) -> list:
+    """Code-level backstop for the prompt's Languages hard-rule -- Gemini is
+    told the Languages grouping is never optional, but style constraints
+    aren't always followed perfectly (same rationale as NO_EM_DASH_RULE's
+    _strip_em_dashes backstop in gemini_client.py), so append it here if it's
+    missing rather than relying on the prompt alone."""
+    if any(s.strip().lower().startswith("languages:") for s in skills):
+        return skills
+    languages_line = next((s for s in master_skills if s.strip().lower().startswith("languages:")), None)
+    return skills + [languages_line] if languages_line else skills
+
+
+def _read_draft_state() -> dict:
+    """Reads the full current draft out of request.form -- shared by
+    /generate-pdf (which renders it to PDF) and /recheck_fit (which
+    assembles it into text for re-scoring). Single source of truth for
+    "what does the current draft actually say right now", so the two can
+    never drift out of sync with each other or with the textarea field
+    names on edit.html."""
+    state = {
+        "contact": {
+            "name": request.form.get("contact_name", CONTACT["name"]),
+            "location": request.form.get("contact_location", CONTACT["location"]),
+            "phone": request.form.get("contact_phone", CONTACT["phone"]),
+            "email": request.form.get("contact_email", CONTACT["email"]),
+            "linkedin": request.form.get("contact_linkedin", CONTACT["linkedin"]),
+            "github": request.form.get("contact_github", CONTACT["github"]),
+        },
+        "summary": request.form.get("summary", "").strip(),
+        "experience": [],
+        "skills": [l.strip() for l in request.form.get("skills", "").split("\n") if l.strip()],
+        "education": [l.strip() for l in request.form.get("education", "").split("\n") if l.strip()],
+        "interests_title": request.form.get("interests_title", INTERESTS_SECTION_TITLE),
+        "interests": [l.strip() for l in request.form.get("interests", "").split("\n") if l.strip()],
+    }
+    for i, meta in enumerate(EMPLOYMENT_META):
+        state["experience"].append({
+            "employer": request.form.get(f"employer_{i}", ""),
+            "role_key": meta["role_key"],
+            "title": request.form.get(f"title_{i}", ""),
+            "dates": request.form.get(f"dates_{i}", ""),
+            "bullets": [l.strip() for l in request.form.get(f"bullets_{i}", "").split("\n") if l.strip()],
+        })
+    return state
+
+
+def _draft_state_to_text(state: dict) -> str:
+    """Flattens a draft state dict (see _read_draft_state) into plain text
+    shaped like an actual resume, for re-scoring with score_fit() the same
+    way the master resume docx text is scored at /analyze time -- same
+    scoring function and methodology, just pointed at a specific tailored
+    draft's current text instead of the full master resume, so Re-check
+    Fit's number is directly comparable to itself across edits."""
+    parts = [state["contact"]["name"], state["summary"]]
+    for job in state["experience"]:
+        parts.append(f"{job['employer']} -- {job['title']} ({job['dates']})")
+        parts.extend(job["bullets"])
+    parts.append("SKILLS")
+    parts.extend(state["skills"])
+    parts.append("EDUCATION & CERTIFICATIONS")
+    parts.extend(state["education"])
+    parts.append(state["interests_title"])
+    parts.extend(state["interests"])
+    return "\n".join(p for p in parts if p)
+
+
+def _group_gaps_by_section(gaps: list) -> dict:
+    """fit_score.gaps is now a list of {"text", "section"} objects (see
+    score_fit's prompt) instead of bare strings -- group them by section so
+    edit.html can show each gap next to the part of the resume it's about."""
+    grouped = {}
+    for g in gaps:
+        key = (g.get("section") or "general").strip() if isinstance(g, dict) else "general"
+        text = g.get("text", "") if isinstance(g, dict) else str(g)
+        if text:
+            grouped.setdefault(key, []).append(text)
+    return grouped
 
 
 @app.route("/", methods=["GET"])
@@ -106,19 +192,31 @@ def analyze():
     try:
         # 1. Structured extraction -- facts only
         job_fields = extract_job_posting(posting_text)
+
+        # A fit score with nothing to check against is not a low-confidence
+        # score, it's a fabricated one -- refuse rather than score. Happens when
+        # a URL returns real-looking page chrome (e.g. a careers page's Terms of
+        # Use) while the posting itself loads via JavaScript.
+        if not (job_fields.get("minimum_requirements") or job_fields.get("preferred_qualifications")):
+            return render_template(
+                "index.html",
+                fetch_failed=True,
+                fetch_reason=(
+                    "no job requirements were found in that text, so there's nothing to score "
+                    "against -- the page probably loads the posting with JavaScript"
+                ),
+                job_url=job_url,
+            )
+
         company = job_fields.get("company") or "Unknown Company"
         team = job_fields.get("team")
         role_title = job_fields.get("role_title") or "Unknown Role"
 
-        # 2. Team/company research (keyless web search -> Gemini synthesis)
-        snippets = gather_team_research_snippets(company, team)
-        if snippets:
-            brief = research_team_brief(company, team, snippets)
-        else:
-            brief = (
-                "No usable search results came back for this company/team -- proceeding "
-                "without a research brief."
-            )
+        # 2. Team/company research (Gemini + Google Search grounding). Shown on
+        # the review page only -- see web_research.py's docstring for why the
+        # scoring and drafting prompts get RESEARCH_NOT_INCLUDED instead.
+        research = research_team(company, team)
+        brief = RESEARCH_NOT_INCLUDED
 
         # 3. Fit score + honest gaps ONLY -- no resume drafting yet. This is the
         # token-saving split: the expensive drafting call only fires if the user
@@ -131,6 +229,8 @@ def analyze():
             "job_fields": job_fields,
             "research_brief": brief,
             "posting_text": posting_text,
+            "fit": fit,  # full score (not just gaps) -- edit.html uses overall_pct as the
+                         # pre-edit baseline for Re-check Fit's delta
         })
 
         return render_template(
@@ -139,7 +239,7 @@ def analyze():
             team=team,
             role_title=role_title,
             job_fields=job_fields,
-            brief=brief,
+            research=research,
             fit=fit,
             carry_state=carry_state,
         )
@@ -160,6 +260,8 @@ def generate():
         carried = json.loads(request.form.get("carry_state", "{}"))
         job_fields = carried["job_fields"]
         brief = carried["research_brief"]
+        initial_fit = carried.get("fit", {})
+        gaps = initial_fit.get("gaps", [])
         company = job_fields.get("company") or "Unknown Company"
         role_title = job_fields.get("role_title") or "Unknown Role"
 
@@ -223,10 +325,12 @@ def generate():
                         existing_starts.add(fallback_bullet[:40])
             bullets[role_key] = current
         skills = tailored.get("skills_section") or master_skills[:3]
+        skills = _ensure_languages_included(skills, master_skills)
 
         experience = [
             {
                 "employer": meta["employer"],
+                "role_key": meta["role_key"],
                 "title": meta["title"],
                 "dates": meta["dates"],
                 "bullets": bullets.get(meta["role_key"], []),
@@ -256,6 +360,12 @@ def generate():
             interests=INTERESTS,
             instruction_notes=tailored.get("instruction_notes", ""),
             learned_facts_saved=learned_facts_saved,
+            gaps_by_section=_group_gaps_by_section(gaps),
+            gaps_json=json.dumps(gaps),
+            job_fields_json=json.dumps(job_fields),
+            research_brief=brief,
+            initial_fit=initial_fit,
+            initial_fit_json=json.dumps(initial_fit),
         )
 
     except Exception as e:
@@ -274,30 +384,7 @@ def generate_pdf():
         company = request.form.get("company", "Unknown Company")
         team = request.form.get("team", "") or None
         role_title = request.form.get("role_title", "Unknown Role")
-
-        state = {
-            "contact": {
-                "name": request.form.get("contact_name", CONTACT["name"]),
-                "location": request.form.get("contact_location", CONTACT["location"]),
-                "phone": request.form.get("contact_phone", CONTACT["phone"]),
-                "email": request.form.get("contact_email", CONTACT["email"]),
-                "linkedin": request.form.get("contact_linkedin", CONTACT["linkedin"]),
-                "github": request.form.get("contact_github", CONTACT["github"]),
-            },
-            "summary": request.form.get("summary", "").strip(),
-            "experience": [],
-            "skills": [l.strip() for l in request.form.get("skills", "").split("\n") if l.strip()],
-            "education": [l.strip() for l in request.form.get("education", "").split("\n") if l.strip()],
-            "interests_title": request.form.get("interests_title", INTERESTS_SECTION_TITLE),
-            "interests": [l.strip() for l in request.form.get("interests", "").split("\n") if l.strip()],
-        }
-        for i in range(len(EMPLOYMENT_META)):
-            state["experience"].append({
-                "employer": request.form.get(f"employer_{i}", ""),
-                "title": request.form.get(f"title_{i}", ""),
-                "dates": request.form.get(f"dates_{i}", ""),
-                "bullets": [l.strip() for l in request.form.get(f"bullets_{i}", "").split("\n") if l.strip()],
-            })
+        state = _read_draft_state()
 
         # Learn from direct manual edits, not just typed instructions: diff
         # what was ORIGINALLY drafted (carried in hidden orig_* fields) against
@@ -309,7 +396,11 @@ def generate_pdf():
         # dropping something from one specific application is just as often
         # a relevance call for that posting, not a correction -- only new
         # lines get persisted, and only after final Generate PDF, not after
-        # every keystroke.
+        # every keystroke. (A line removed via the Apply Edit prompt box
+        # instead of by hand IS treated as "purge it" -- see edit_section()
+        # above, which retires it immediately, since a typed removal
+        # instruction is a much more deliberate signal than freehand
+        # deletion in a textarea.)
         def _new_lines(orig_field: str, final_lines: list[str]) -> list[str]:
             orig_set = {l.strip() for l in request.form.get(orig_field, "").split("\n") if l.strip()}
             seen = set()
@@ -329,6 +420,9 @@ def generate_pdf():
         for text in _new_lines("orig_education", state["education"]):
             edit_facts.append({"category": "certification", "employer": None, "text": text})
         learned_facts_saved = save_learned_facts(edit_facts, company, role_title)
+
+        gaps_json = request.form.get("gaps_json", "[]")
+        gaps_by_section = _group_gaps_by_section(json.loads(gaps_json))
 
         out_dir = _out_dir_for(company, role_title)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -353,6 +447,12 @@ def generate_pdf():
             out_dir=str(out_dir),
             just_saved=True,
             learned_facts_saved=learned_facts_saved,
+            gaps_by_section=gaps_by_section,
+            gaps_json=gaps_json,
+            job_fields_json=request.form.get("job_fields_json", "{}"),
+            research_brief=request.form.get("research_brief", ""),
+            initial_fit_json=request.form.get("initial_fit_json", "{}"),
+            initial_fit=json.loads(request.form.get("initial_fit_json", "{}")),
         )
 
     except Exception as e:
@@ -361,6 +461,143 @@ def generate_pdf():
             error=f"Something broke while generating the PDF: {e}",
             error_detail=traceback.format_exc(),
         )
+
+
+@app.route("/recheck_fit", methods=["POST"])
+def recheck_fit():
+    """Backs the "Re-check Fit" button on edit.html: re-scores the CURRENT
+    draft (as it stands in the editor right now, edits and all) against the
+    same job posting score_fit() screened the master resume against at
+    /analyze time. That original score is about whether the CANDIDATE
+    broadly fits the role; this one is about whether THIS SPECIFIC TAILORED
+    DRAFT does -- same scoring function and prompt, just pointed at
+    _draft_state_to_text()'s flattened current-draft text instead of the
+    full master resume, so a click after editing tells the candidate
+    whether their edits actually moved the number, not just whether their
+    career broadly fits. Read-only: doesn't touch learned_facts.json or
+    anything on disk."""
+    try:
+        job_fields = json.loads(request.form.get("job_fields_json", "{}"))
+        research_brief = request.form.get("research_brief", "")
+        state = _read_draft_state()
+        draft_text = _draft_state_to_text(state)
+        master_skills = get_master_skills()
+        result = score_fit(draft_text, job_fields, master_skills, ROLE_KEYS, research_brief)
+        return {"fit": result["fit_score"]}
+    except Exception as e:
+        return {"error": str(e)}, 500
+
+
+@app.route("/edit_section", methods=["POST"])
+def edit_section():
+    """Backs the per-section prompt box on edit.html: applies the
+    candidate's natural-language instruction (remove a bullet, reword one,
+    add something they describe, or any mix) to that section's current
+    content, grounded against the master resume so an instruction can
+    reference a real fact without retyping it.
+
+    NEW content is handled the same deferred way as everywhere else in this
+    app -- once the JS on the page replaces the matching bullets/skills/
+    education/summary field with the returned content, the EXISTING
+    diff-and-learn step already wired into /generate-pdf picks up any new
+    lines and saves them, only once the candidate actually commits by
+    clicking Generate PDF.
+
+    REMOVED content is different and handled here, immediately, not
+    deferred: an explicit "remove X" instruction is a far stronger signal of
+    intent than an ambient textarea edit (which stays un-persisted, exactly
+    as before -- see the _new_lines() comment in generate_pdf()), so every
+    line apply_resume_edit() reports removed gets retired from the master
+    pool (personal_data.py's static lists plus learned_facts.json combined)
+    right away, independent of whether this particular draft ever gets
+    saved. Retiring is purely additive -- a "retired_*" suppression entry in
+    learned_facts.json, never a rewrite of personal_data.py or a deletion of
+    an existing entry -- so it's always reversible by removing that one
+    entry by hand."""
+    try:
+        section = request.form.get("section", "").strip()
+        current_content = request.form.get("current_content", "")
+        instruction = request.form.get("instruction", "").strip()
+        job_fields = json.loads(request.form.get("job_fields_json", "{}"))
+        if not instruction:
+            return {"error": "Nothing to apply -- the box was empty."}, 400
+        master_resume = load_master_resume()
+        master_skills = get_master_skills()
+        result = apply_resume_edit(section, current_content, instruction, job_fields,
+                                    master_resume, master_skills)
+
+        removed = result.get("removed_lines") or []
+        retired_count = 0
+        if removed:
+            role_key = section if section in ROLE_KEYS else None
+            retired_category = (
+                "retired_bullet" if role_key else
+                "retired_skill" if section == "skills" else
+                "retired_certification" if section == "education" else
+                None  # "summary" never reaches here -- see removed_lines: [] in gemini_client.py
+            )
+            if retired_category:
+                retire_facts = [{"category": retired_category, "employer": role_key, "text": t}
+                                 for t in removed]
+                saved = save_learned_facts(
+                    retire_facts,
+                    request.form.get("company", ""),
+                    request.form.get("role_title", ""),
+                )
+                retired_count = len(saved)
+
+        return {"updated_content": result.get("updated_content", current_content),
+                "note": result.get("note", ""),
+                "retired_count": retired_count}
+    except Exception as e:
+        return {"error": str(e)}, 500
+
+
+@app.route("/recruiter_outreach", methods=["POST"])
+def recruiter_outreach():
+    """Backs the "Reach the recruiter" card edit.html shows after Generate
+    PDF: who to contact (LinkedIn search links + Hunter's records, see
+    recruiter_lookup.py for why names never come from the LLM) and a short
+    note grounded in the draft that was just saved. Fetched by the page
+    after it loads, so a slow or failed lookup never holds up the PDF.
+    Each part fails on its own -- a Gemini error still returns the links
+    and the Hunter result. Read-only apart from Hunter's response cache."""
+    company = request.form.get("company", "")
+    role_title = request.form.get("role_title", "")
+    state = _read_draft_state()
+
+    outreach, outreach_error = {}, ""
+    try:
+        outreach = draft_recruiter_outreach(
+            company, role_title, json.loads(request.form.get("job_fields_json", "{}")),
+            _draft_state_to_text(state), _display_name(state["contact"]["name"]),
+        )
+        # Signature lines come from the contact fields, not the model.
+        signature = "\n".join(filter(None, [state["contact"]["phone"], state["contact"]["linkedin"]]))
+        if signature and outreach.get("email_body"):
+            outreach["email_body"] = outreach["email_body"].rstrip() + "\n" + signature
+    except Exception as e:
+        outreach_error = str(e)
+
+    return {
+        "outreach": outreach,
+        "outreach_error": outreach_error,
+        "links": linkedin_search_links(company, outreach.get("function_keyword", ""),
+                                       outreach.get("hiring_manager_title", "")),
+        "hunter": hunter_company_contacts(company),
+    }
+
+
+@app.route("/find_email", methods=["POST"])
+def find_email():
+    """Looks up one person's address with Hunter's Email Finder, for the name
+    the candidate typed into the "Reach the recruiter" card."""
+    first = request.form.get("first_name", "").strip()
+    last = request.form.get("last_name", "").strip()
+    if not (first and last):
+        return {"error": "Type their first and last name first."}, 400
+    return hunter_find_email(request.form.get("domain", "").strip(),
+                             request.form.get("company", "").strip(), first, last)
 
 
 @app.route("/download")

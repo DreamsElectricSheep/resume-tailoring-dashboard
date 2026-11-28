@@ -96,25 +96,32 @@ def save_learned_facts(new_facts: list[dict], source_company: str, source_role: 
     """Appends newly-confirmed facts to the living-document store. Each fact
     dict from Gemini has {category, employer, text} -- date/source are added
     here for an audit trail. Returns the saved entries (with dates/source)
-    for a confirmation banner."""
+    for a confirmation banner.
+
+    Dedup key is (category, text), not text alone -- a "retired_bullet" entry
+    must never be silently dropped just because some OTHER category (e.g. a
+    still-active "bullet" fact) happens to already contain identical text.
+    Those are different kinds of record even when the text coincides."""
     if not new_facts:
         return []
     existing = load_learned_facts()
-    existing_texts = {f["text"] for f in existing}
+    existing_keys = {(f.get("category"), f["text"]) for f in existing}
     saved = []
     for fact in new_facts:
         text = (fact.get("text") or "").strip()
-        if not text or text in existing_texts:
-            continue  # skip empty or exact-duplicate facts (already learned)
+        category = fact.get("category", "summary_fact")
+        if not text or (category, text) in existing_keys:
+            continue  # skip empty or exact-duplicate (same category + text) facts
         entry = {
             "date": date.today().isoformat(),
-            "category": fact.get("category", "summary_fact"),
+            "category": category,
             "employer": fact.get("employer"),
             "text": text,
             "source_company": source_company,
             "source_role": source_role,
         }
         existing.append(entry)
+        existing_keys.add((category, text))
         saved.append(entry)
     if saved:
         with open(LEARNED_FACTS_PATH, "w", encoding="utf-8") as f:
@@ -122,10 +129,35 @@ def save_learned_facts(new_facts: list[dict], source_company: str, source_role: 
     return saved
 
 
+def _dedupe(items: list[str]) -> list[str]:
+    """First-occurrence-wins dedup, order preserved. Needed because a fact
+    can legitimately end up in BOTH personal_data.py's static list AND
+    learned_facts.json (e.g. a candidate correction that happens to land on
+    exactly the same wording personal_data.py was already updated to use) --
+    without this, the same line would render twice with no visual indication
+    it's one fact, not two. Exact-text only, deliberately not fuzzy: a
+    reworded near-duplicate is a judgment call for a human or an LLM
+    (see apply_resume_edit()'s OVERLAP CHECK), not something safe to collapse
+    mechanically -- this only catches the case where the text is identical."""
+    seen = set()
+    out = []
+    for item in items:
+        if item not in seen:
+            out.append(item)
+            seen.add(item)
+    return out
+
+
 def get_master_skills() -> list[str]:
-    """MASTER_SKILLS plus any learned 'skill' facts, merged fresh each call."""
-    learned = [f["text"] for f in load_learned_facts() if f.get("category") == "skill"]
-    return MASTER_SKILLS + learned
+    """MASTER_SKILLS plus any learned 'skill' facts, minus anything the
+    candidate explicitly retired via an Apply Edit removal (see
+    apply_resume_edit() in gemini_client.py) -- retirement is a suppression
+    entry, never a mutation of MASTER_SKILLS or an already-saved fact, so
+    it's always reversible by deleting that one learned_facts.json entry."""
+    learned = load_learned_facts()
+    added = [f["text"] for f in learned if f.get("category") == "skill"]
+    retired = {f["text"] for f in learned if f.get("category") == "retired_skill"}
+    return _dedupe([s for s in MASTER_SKILLS + added if s not in retired])
 
 
 def _cert_sort_key(entry: str) -> datetime:
@@ -140,24 +172,35 @@ def _cert_sort_key(entry: str) -> datetime:
 
 
 def get_education_certifications() -> list[str]:
-    """EDUCATION_CERTIFICATIONS plus any learned 'certification' facts, sorted
+    """EDUCATION_CERTIFICATIONS plus any learned 'certification' facts, minus
+    anything explicitly retired (see get_master_skills()), sorted
     most-recent-first by the trailing 'Month Year' in each entry. The base
     list was never actually in date order (each new cert got hand-inserted
     wherever was convenient at the time), so this sorts the whole combined
     list rather than just appending learned entries at the end."""
-    learned = [f["text"] for f in load_learned_facts()
-               if f.get("category") in ("certification", "education")]
-    combined = EDUCATION_CERTIFICATIONS + learned
+    learned = load_learned_facts()
+    added = [f["text"] for f in learned if f.get("category") in ("certification", "education")]
+    retired = {f["text"] for f in learned if f.get("category") == "retired_certification"}
+    combined = _dedupe([c for c in EDUCATION_CERTIFICATIONS + added if c not in retired])
     return sorted(combined, key=_cert_sort_key, reverse=True)
 
 
 def get_master_bullets_by_employer() -> dict:
     """MASTER_BULLETS_BY_EMPLOYER (fallback safety net) plus any learned
-    'bullet' facts appended under their employer."""
+    'bullet' facts appended under their employer, minus anything explicitly
+    retired for that employer (see get_master_skills()). A "retired_bullet"
+    fact suppresses a bullet by exact (employer, text) match regardless of
+    whether that bullet originated from MASTER_BULLETS_BY_EMPLOYER itself or
+    from an earlier learned 'bullet' fact -- either way it's real, existing
+    content being turned off, not a personal_data.py edit."""
     merged = copy.deepcopy(MASTER_BULLETS_BY_EMPLOYER)
-    for f in load_learned_facts():
+    learned = load_learned_facts()
+    for f in learned:
         if f.get("category") == "bullet" and f.get("employer") in merged:
             merged[f["employer"]].append(f["text"])
+    retired = {(f.get("employer"), f["text"]) for f in learned if f.get("category") == "retired_bullet"}
+    for employer in merged:
+        merged[employer] = _dedupe([b for b in merged[employer] if (employer, b) not in retired])
     return merged
 
 
