@@ -228,6 +228,22 @@ def load_master_resume() -> str:
     learned = [f for f in all_learned
                if not str(f.get("category", "")).startswith("retired_")
                and f["text"] not in retired_texts]
+
+    # A retired line also has to leave the docx text, or "replace the old
+    # wording everywhere" on the review checklist would leave the old version
+    # in front of the drafter. Exact matches only (ignoring punctuation and
+    # the "Label: " prefix docx lines don't have) -- never fuzzy.
+    def _n(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+    retired_norms = set()
+    for t in retired_texts:
+        retired_norms.add(_n(t))
+        if ": " in t:
+            retired_norms.add(_n(t.split(": ", 1)[1]))
+    retired_norms.discard("")
+    if retired_norms:
+        text = "\n".join(line for line in text.split("\n") if _n(line) not in retired_norms)
+
     if learned:
         # Bullets carry their employer: without it the drafter had to guess
         # which job a learned bullet belonged to.

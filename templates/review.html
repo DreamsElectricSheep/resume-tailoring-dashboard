@@ -56,6 +56,17 @@
     .answer textarea { min-height: 46px; resize: vertical; }
     .answer .field-error { border-color: #b91c1c; }
     .answer-error { display: none; color: #b91c1c; font-size: 0.8rem; margin-top: 6px; }
+    .pick-label { font-size: 0.8rem; font-weight: 600; color: #444; margin: 12px 0 4px; }
+    .answer label.option { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; font-size: 0.86rem; color: #222; line-height: 1.45; margin: 6px 0; padding: 8px 10px; background: white; border: 1px solid #dde3f5; border-radius: 6px; cursor: pointer; }
+    .answer label.option:hover { border-color: #a5b4fc; }
+    .answer label.option input { margin-top: 3px; }
+    .options-actions { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+    .more-btn { font: inherit; font-size: 0.8rem; padding: 5px 10px; border: 1px solid #c7d2fe; background: white; border-radius: 6px; cursor: pointer; color: #3730a3; }
+    .more-btn:disabled { opacity: 0.5; cursor: default; }
+    .options-status { font-size: 0.8rem; color: #666; }
+    .bullet-hint { font-size: 0.78rem; color: #666; margin-top: 4px; }
+    .answer label.replace-label { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; color: #555; margin-top: 10px; }
+    mark { background: #fff3a3; padding: 0 2px; border-radius: 2px; }
   </style>
 </head>
 <body>
@@ -101,9 +112,10 @@
       {% else %}
       <div class="checklist-intro">
         Your master resume already covers <strong>{{ covered_count }} of {{ checklist|length }}</strong> things this posting asks for.
-        For anything else you have actually done, check <strong>Yes</strong> and answer three short questions. Each answer becomes a
-        bullet (the problem, what you did, the result) under the role you pick, and is saved for every future application.
-        Leave unchecked anything you haven't done: the resume will not claim it.
+        For anything else you have actually done, check <strong>Yes</strong>, pick the closest drafted bullet, and edit it to match
+        what really happened. Drafts never contain real numbers: each <mark>[placeholder]</mark> is for your actual figure.
+        Covered items can be clarified the same way. Your bullets are saved for every future application, and anything
+        left unchecked stays off the resume.
       </div>
       {% set source_names = {'responsibility': 'Responsibility', 'minimum': 'Minimum qualification', 'preferred': 'Preferred qualification'} %}
       {% for item in checklist %}
@@ -117,20 +129,34 @@
         {% endif %}
         <label class="yes-label">
           <input type="checkbox" name="cov_{{ item.index }}_yes" value="1" class="yes-box" data-target="answer-{{ item.index }}">
-          {% if item.covered %}Add another example with a measurable result{% else %}Yes, I've done this{% endif %}
+          {% if item.covered %}Edit or clarify how you meet this{% else %}Yes, I've done this{% endif %}
         </label>
-        <div class="answer" id="answer-{{ item.index }}">
+        {% set default_role = item.evidence_role or item.likely_role or roles[0].role_key %}
+        <div class="answer" id="answer-{{ item.index }}" data-index="{{ item.index }}"
+             data-requirement="{{ item.text }}"
+             data-evidence-role="{{ item.evidence_role or '' }}"
+             data-quote="{{ item.evidence_quote or '' }}"
+             data-drafted-role="{{ default_role }}"
+             data-options='{{ (item.options or [])|tojson }}'>
           <label for="cov_{{ item.index }}_role">Which role?</label>
-          <select name="cov_{{ item.index }}_role" id="cov_{{ item.index }}_role">
-            {% for m in roles %}<option value="{{ m.role_key }}">{{ m.employer }} - {{ m.title }} ({{ m.dates }})</option>{% endfor %}
+          <select name="cov_{{ item.index }}_role" id="cov_{{ item.index }}_role" class="role-select">
+            {% for m in roles %}<option value="{{ m.role_key }}" {% if m.role_key == default_role %}selected{% endif %}>{{ m.employer }} - {{ m.title }} ({{ m.dates }})</option>{% endfor %}
           </select>
-          <label for="cov_{{ item.index }}_problem">The problem or situation</label>
-          <textarea name="cov_{{ item.index }}_problem" id="cov_{{ item.index }}_problem" placeholder="What needed solving, or what was at risk?"></textarea>
-          <label for="cov_{{ item.index }}_action">What you did</label>
-          <textarea name="cov_{{ item.index }}_action" id="cov_{{ item.index }}_action" class="req-action" placeholder="The specific steps you took."></textarea>
-          <label for="cov_{{ item.index }}_result">The result, with a number if you have one</label>
-          <textarea name="cov_{{ item.index }}_result" id="cov_{{ item.index }}_result" class="req-result" placeholder="e.g. {{ item.result_hint or 'cut turnaround 40%, 12 assessments a month, $2M in losses avoided' }}"></textarea>
-          <div class="answer-error">Fill in what you did or the result, or uncheck this item.</div>
+          <div class="pick-label">Pick the closest</div>
+          <div class="options-list"></div>
+          <div class="options-actions">
+            <button type="button" class="more-btn">More suggestions</button>
+            <span class="options-status"></span>
+          </div>
+          <input type="hidden" name="cov_{{ item.index }}_draft" class="draft-field" value="">
+          <label for="cov_{{ item.index }}_notes">Now tell me what's actually true, the way you'd say it</label>
+          <textarea name="cov_{{ item.index }}_notes" id="cov_{{ item.index }}_notes" class="notes-box" rows="3"
+                    placeholder="e.g. More like 30 a month, mostly on X and Telegram. I briefed the SAC every Monday. Drop the part about partners."></textarea>
+          <div class="bullet-hint">No need to be exact or polished. Mention your real numbers for the <mark>[placeholders]</mark>; any you skip get written without a number, never guessed. You can fine-tune the finished bullet on the next page.</div>
+          {% if item.covered and item.evidence_quote %}
+          <label class="replace-label"><input type="checkbox" name="cov_{{ item.index }}_replace" value="1"> My current wording was wrong: replace it on every future resume too, not just this one</label>
+          {% endif %}
+          <div class="answer-error"></div>
         </div>
       </div>
       {% endfor %}
@@ -199,27 +225,128 @@
     // New tab, so following a suggestion can't lose the notes typed on this page.
     document.querySelectorAll('.search-suggestions a').forEach(function (a) { a.target = '_blank'; });
 
-    // Checklist: a ticked "Yes" opens its answer fields. Runs on load too, so a
-    // box the browser restores as checked (Back button) shows its fields.
+    // ---- Responsibilities checklist ------------------------------------
+    // Ticking an item opens its panel: drafted bullets to pick from (shown
+    // instantly when they were drafted during Analyze, fetched otherwise),
+    // plus a free-text notes box. The picked draft travels in a hidden field;
+    // the server turns draft + notes into the finished bullet.
+    var jobFieldsJson = (function () {
+      try {
+        var carry = JSON.parse(document.querySelector('input[name="carry_state"]').value);
+        return JSON.stringify(carry.job_fields || {});
+      } catch (err) { return '{}'; }
+    })();
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+    function highlight(s) {
+      return escapeHtml(s).replace(/\[[^\]]*\]/g, function (m) { return '<mark>' + m + '</mark>'; });
+    }
+    function usingRealWording(panel) {
+      return panel.dataset.quote && panel.querySelector('.role-select').value === panel.dataset.evidenceRole;
+    }
+
+    function renderOptions(panel, suggestions) {
+      var list = panel.querySelector('.options-list');
+      var draftField = panel.querySelector('.draft-field');
+      var choices = [];
+      if (usingRealWording(panel)) choices.push({ text: panel.dataset.quote, tag: 'Your current wording' });
+      suggestions.forEach(function (s) { choices.push({ text: s, tag: '' }); });
+      choices.push({ text: '', tag: "None of these fit, I'll describe it below" });
+      panel.dataset.options = JSON.stringify(suggestions);
+      list.innerHTML = '';
+      choices.forEach(function (choice) {
+        var label = document.createElement('label');
+        label.className = 'option';
+        var radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'pick_' + panel.dataset.index;  // UI only, the hidden field is what's submitted
+        radio.checked = choice.text !== '' && choice.text === draftField.value;
+        radio.addEventListener('change', function () {
+          draftField.value = choice.text;
+          if (!choice.text) panel.querySelector('.notes-box').focus();
+        });
+        var span = document.createElement('span');
+        span.innerHTML = (choice.tag ? '<strong>' + escapeHtml(choice.tag) + (choice.text ? ':</strong> ' : '</strong>') : '')
+                         + highlight(choice.text);
+        label.appendChild(radio);
+        label.appendChild(span);
+        list.appendChild(label);
+      });
+    }
+
+    function fetchOptions(panel, more) {
+      var status = panel.querySelector('.options-status');
+      var moreBtn = panel.querySelector('.more-btn');
+      var shown = JSON.parse(panel.dataset.options || '[]');
+      var form = new FormData();
+      form.append('requirement', panel.dataset.requirement);
+      form.append('role_key', panel.querySelector('.role-select').value);
+      form.append('job_fields_json', jobFieldsJson);
+      form.append('avoid', JSON.stringify(more ? shown : []));
+      if (usingRealWording(panel)) form.append('source_bullet', panel.dataset.quote);
+      var token = panel._token = (panel._token || 0) + 1;  // a newer request wins
+      status.textContent = 'Drafting suggestions...';
+      moreBtn.disabled = true;
+      fetch('/suggest_options', { method: 'POST', body: form })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (token !== panel._token) return;
+          moreBtn.disabled = false;
+          if (data.error) {
+            status.textContent = "Couldn't draft suggestions just now. Describe it in the box below instead.";
+            return;
+          }
+          status.textContent = data.options.length ? '' : 'No new angles came back. Describe it in the box below.';
+          renderOptions(panel, more ? shown.concat(data.options) : data.options);
+        })
+        .catch(function () {
+          if (token !== panel._token) return;
+          moreBtn.disabled = false;
+          status.textContent = "Couldn't reach the dashboard. Describe it in the box below instead.";
+        });
+    }
+
     document.querySelectorAll('.yes-box').forEach(function (box) {
       var panel = document.getElementById(box.dataset.target);
-      function sync() { panel.classList.toggle('open', box.checked); }
-      box.addEventListener('change', sync);
-      sync();
+      var draftField = panel.querySelector('.draft-field');
+      function open() {
+        panel.classList.toggle('open', box.checked);
+        if (!box.checked || panel.dataset.ready) return;
+        panel.dataset.ready = '1';
+        // Clarifying a covered item starts from the current wording.
+        if (usingRealWording(panel) && !draftField.value) draftField.value = panel.dataset.quote;
+        // Drafts made during Analyze only apply to the role they were written
+        // for -- the Back button can restore the dropdown to a different one.
+        var drafted = JSON.parse(panel.dataset.options || '[]');
+        if (panel.querySelector('.role-select').value !== panel.dataset.draftedRole) drafted = [];
+        renderOptions(panel, drafted);
+        if (!drafted.length) fetchOptions(panel, false);
+      }
+      box.addEventListener('change', open);
+      open();  // the Back button can restore a box as already checked
+
+      panel.querySelector('.role-select').addEventListener('change', function () {
+        draftField.value = usingRealWording(panel) ? panel.dataset.quote : '';
+        panel.dataset.options = '[]';
+        renderOptions(panel, []);
+        fetchOptions(panel, false);
+      });
+      panel.querySelector('.more-btn').addEventListener('click', function () { fetchOptions(panel, true); });
     });
 
-    // A ticked item with nothing in "what you did" or "result" would be dropped
-    // silently server-side, so stop the submit and point at it instead.
+    // A ticked item needs something to work from: a picked draft or a note.
     document.querySelector('form').addEventListener('submit', function (e) {
       var firstBad = null;
       document.querySelectorAll('.yes-box').forEach(function (box) {
         var panel = document.getElementById(box.dataset.target);
-        var action = panel.querySelector('.req-action');
-        var result = panel.querySelector('.req-result');
-        var bad = box.checked && !action.value.trim() && !result.value.trim();
-        panel.querySelector('.answer-error').style.display = bad ? 'block' : 'none';
-        action.classList.toggle('field-error', bad);
-        result.classList.toggle('field-error', bad);
+        var notes = panel.querySelector('.notes-box');
+        var bad = box.checked && !panel.querySelector('.draft-field').value && !notes.value.trim();
+        var error = panel.querySelector('.answer-error');
+        error.textContent = bad ? 'Pick the closest draft or tell me what you did (or uncheck this item).' : '';
+        error.style.display = bad ? 'block' : 'none';
+        notes.classList.toggle('field-error', bad);
         if (bad && !firstBad) firstBad = panel;
       });
       if (firstBad) {

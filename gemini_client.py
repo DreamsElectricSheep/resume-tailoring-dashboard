@@ -543,6 +543,12 @@ RESEARCH BRIEF:
     return _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.4))
 
 
+def _norm_text(text: str) -> str:
+    """Lowercase alphanumerics only -- for "is this the same text" checks that
+    shouldn't trip over punctuation, quotes, or whitespace differences."""
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
 def map_requirement_coverage(master_resume: str, job_fields: dict,
                              employer_names: list[str]) -> list[dict]:
     """Backs the review page's responsibilities checklist: for every
@@ -586,6 +592,12 @@ For EACH numbered posting item below, decide:
   under. If several roles show it, pick the most recent (earliest in the list). null when not covered.
 - evidence: when covered, a short paraphrase (under 25 words) of the specific master-resume fact
   that covers it. Empty string when not covered.
+- evidence_quote: when covered, the single master-resume line that best shows it, copied
+  CHARACTER FOR CHARACTER (for an ADDITIONALLY CONFIRMED FACTS entry, copy only the text after the
+  "(bullet, EMPLOYER)" prefix). Do not shorten, fix, or reword it. Empty string when not covered.
+- likely_role: when NOT covered, the employer key whose work in the master resume is most closely
+  related to this item, i.e. where the candidate would most plausibly have done it. null if nothing
+  in the resume is related. null when covered.
 - question: a plain-language yes/no question asking whether the candidate has ever done this,
   in second person, specific to the item, no jargon. Example: "Have you used publicly available
   sources (news, social media, public records) to research physical security threats?"
@@ -600,7 +612,7 @@ POSTING ITEMS:
 {numbered}
 
 Return JSON shaped exactly like:
-{{"items": [{{"index": 0, "checkable": true, "covered": false, "evidence_role": null, "evidence": "", "question": "...", "result_hint": "..."}}]}}
+{{"items": [{{"index": 0, "checkable": true, "covered": false, "evidence_role": null, "evidence": "", "evidence_quote": "", "likely_role": "...", "question": "...", "result_hint": "..."}}]}}
 One entry per posting item, using the same index numbers as above.
 
 MASTER RESUME:
@@ -614,11 +626,19 @@ MASTER RESUME:
         if isinstance(r, dict) and isinstance(r.get("index"), int):
             by_index[r["index"]] = r
 
+    # A quote only counts if it really is master-resume text: it's offered to
+    # the candidate as "your current wording", numbers and all.
+    resume_norm = _norm_text(master_resume)
+
     out = []
     for i, it in enumerate(items):
         r = by_index.get(i, {})
         role = r.get("evidence_role")
         covered = bool(r.get("covered")) and role in employer_names
+        quote = (r.get("evidence_quote") or "").strip() if covered else ""
+        if quote and _norm_text(quote) not in resume_norm:
+            quote = ""
+        likely = r.get("likely_role")
         out.append({
             "source": it["source"],
             "text": it["text"],
@@ -626,6 +646,8 @@ MASTER RESUME:
             "covered": covered,
             "evidence_role": role if covered else None,
             "evidence": (r.get("evidence") or "").strip() if covered else "",
+            "evidence_quote": quote,
+            "likely_role": likely if (not covered and likely in employer_names) else None,
             "question": (r.get("question") or "").strip() or f"Have you done this? {it['text']}",
             # The template prefixes "e.g." itself.
             "result_hint": re.sub(r"^\s*(e\.g\.|for example)[:,]?\s*", "",
@@ -641,67 +663,180 @@ def _numbers_in(text: str) -> set[str]:
     return {n.replace(",", "").rstrip(".") for n in _ANSWER_NUMBER_RE.findall(text or "")}
 
 
-def _candidate_words_bullet(label: str, answer: dict) -> str:
-    """Last-resort bullet built only from the candidate's own typed words --
-    used when the model twice produced a number the candidate never gave."""
-    parts = [p.strip().rstrip(".") for p in (answer.get("problem"), answer.get("action"),
-                                             answer.get("result")) if p and p.strip()]
-    body = ". ".join(p[0].upper() + p[1:] for p in parts)
-    return f"{label}: {body}." if body else ""
+PLACEHOLDER_RE = re.compile(r"\[[^\]]*\]")
 
 
-def format_confirmed_bullets(answers: list[dict], job_fields: dict) -> list[dict]:
-    """Turns the review-page checklist answers ("yes, I've done this" plus
-    role, problem, what I did, result) into Problem -> Action -> Result
-    bullets. Each answer dict carries requirement, role_key, employer, title,
-    problem, action, result; returns [{role_key, requirement, bullet}].
+def _force_placeholders(text: str, allowed: set[str]) -> str:
+    """Code backstop for the drafts' "never write a number" rule: every number
+    outside an existing [placeholder] that isn't in `allowed` (numbers from
+    the candidate's own real bullet) becomes "[#]". The review page refuses
+    to include a bullet that still has a placeholder, so every number that
+    reaches the resume was typed or kept by the candidate."""
+    def _sub(segment: str) -> str:
+        return _ANSWER_NUMBER_RE.sub(
+            lambda m: m.group(0) if m.group(0).replace(",", "").rstrip(".") in allowed else "[#]",
+            segment)
+    out, last = [], 0
+    for m in PLACEHOLDER_RE.finditer(text):
+        out.append(_sub(text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(_sub(text[last:]))
+    return "".join(out)
 
-    Facts come only from the candidate's own answer. A number in the output
-    that isn't in the candidate's own words (requirement text excluded: the
-    posting's "4 years" is not the candidate's claim) triggers one stricter
-    retry, then a fallback to the candidate's own wording -- the same
-    code-backstop pattern as _strip_em_dashes, because prompt compliance
-    alone isn't reliable for the one thing that must never be invented."""
-    if not answers:
+
+def suggest_bullet_options(master_resume: str, job_fields: dict, items: list[dict],
+                           master_skills: list[str], avoid: list[str] | None = None) -> list[list[str]]:
+    """Drafts 3 example bullets per checklist item for the candidate to pick
+    from and edit, instead of writing problem / action / result from scratch.
+    Each item dict has text (the posting item), role_key, employer, title, and
+    optionally source_bullet: the candidate's real current wording when they
+    are clarifying an item the resume already covers.
+
+    These are suggestions, not facts. Nothing reaches the resume until the
+    candidate picks one, edits it, and fills every [placeholder] -- so the
+    drafts carry no numbers at all, except numbers already in source_bullet
+    (real figures the candidate's own bullet states), enforced in code."""
+    if not items:
         return []
+    skills_block = "\n".join(f"- {s}" for s in master_skills)
+    avoid_block = ""
+    if avoid:
+        avoid_block = ("\nThe candidate has already seen these drafts. Write NEW angles, not rewordings:\n"
+                       + "\n".join(f"- {a}" for a in avoid))
+    blocks = []
+    for i, it in enumerate(items):
+        line = f"{i}. [{it['employer']} - {it['title']}] {it['text']}"
+        if it.get("source_bullet"):
+            line += f"\n   CANDIDATE'S CURRENT REAL BULLET FOR THIS: {it['source_bullet']}"
+        blocks.append(line)
 
-    def _prompt(extra: str = "") -> str:
-        blocks = "\n\n".join(
-            f"ANSWER {i}\n"
-            f"Employer: {a['employer']} ({a['title']})\n"
-            f"Posting item it answers: {a['requirement']}\n"
-            f"The problem or situation: {a.get('problem') or '(not given)'}\n"
-            f"What the candidate did: {a.get('action') or '(not given)'}\n"
-            f"The result: {a.get('result') or '(not given)'}"
-            for i, a in enumerate(answers)
-        )
-        return f"""Turn each of the candidate's answers below into ONE resume bullet. Return ONLY JSON.
+    prompt = f"""You are drafting example resume bullets for a candidate to choose from and then edit.
+For each posting item below, draft 3 DIFFERENT example bullets describing how this candidate would
+plausibly have done that work in the named role, so they can pick the closest one and correct it.
+Return ONLY JSON.
 
 {NO_EM_DASH_RULE}
 
 {JARGON_TRANSLATION_RULE}
 
-FORMAT: "Short Label: description." A 2-5 word label naming the theme (ideally echoing the posting
-item it answers), a colon, then one or at most two sentences, under 45 words total, past tense, no
-first person ("I", "my").
+These are drafts the candidate will verify and correct, so:
+- Ground each draft in what the master resume shows about that role: the same kind of work,
+  mission, partners, and scale. Never invent a new job function, employer, award, or title.
+- NUMBERS: never write a number, percentage, dollar amount, count, or timeframe of your own. Put a
+  placeholder in square brackets wherever one belongs, e.g. "[#] threats", "by [X]%", "within [#]
+  hours". Every draft must end with a measurable result built around such a placeholder.
+- When an item includes the CANDIDATE'S CURRENT REAL BULLET, the candidate is clarifying an
+  existing fact: rewrite THAT bullet to address the posting item more directly. Keep its real facts
+  and numbers exactly; any new number you would add still goes in a [placeholder].
+- TOOLS: name a specific tool or platform only if it appears in the skills inventory below;
+  otherwise describe it generically (e.g. "public social media and news sources").
+- The 3 drafts must be genuinely different angles on the item (e.g. an ongoing routine, a specific
+  investigation, a product or briefing for leadership), not rewordings of one idea.
+- FORMAT: "Short Label: description." A 2-5 word label, then one or two sentences under 45 words,
+  Problem -> Action -> Result, past tense, no first person.{avoid_block}
 
-STRUCTURE: Problem -> Action -> Result. Open with the problem or situation when the candidate gave
-one, then what they did, then the result. Use a strong action verb for the action.
+ITEMS:
+{chr(10).join(blocks)}
 
-FACTS, the most important rule: build each bullet ONLY from what the candidate wrote in that answer.
-You may tighten wording, fix grammar, and choose a stronger verb. You may NOT add any number,
-percentage, dollar amount, count, timeframe, tool, organization, or outcome the candidate did not
-write. Copy every number exactly as the candidate gave it. If the candidate gave no number, state the
-result in words from their answer and never estimate one. Never take a number from the posting item.
-If they gave no problem, start with the action.{extra}
+Return JSON shaped exactly like:
+{{"items": [{{"index": 0, "options": ["Label: ...", "Label: ...", "Label: ..."]}}]}}
+One entry per item, using the same index numbers.
 
-{blocks}
+SKILLS INVENTORY:
+{skills_block}
+
+MASTER RESUME:
+---
+{master_resume}
+---
+
+POSTING: {job_fields.get('role_title')} at {job_fields.get('company')}
+"""
+    result = _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.7))
+    by_index = {}
+    for r in result.get("items", []) if isinstance(result, dict) else []:
+        if isinstance(r, dict) and isinstance(r.get("index"), int):
+            by_index[r["index"]] = r
+
+    out = []
+    avoid_norm = {_norm_text(a) for a in (avoid or [])}
+    for i, it in enumerate(items):
+        allowed = _numbers_in(it.get("source_bullet") or "")
+        seen, options = set(), []
+        for opt in by_index.get(i, {}).get("options") or []:
+            if not isinstance(opt, str) or ":" not in opt:
+                continue
+            opt = _force_placeholders(opt.strip(), allowed)
+            key = _norm_text(opt)
+            if key and key not in seen and key not in avoid_norm:
+                seen.add(key)
+                options.append(opt)
+        out.append(options[:3])
+    return out
+
+
+def compose_checklist_bullets(answers: list[dict], job_fields: dict) -> tuple[list[dict], list[str]]:
+    """Turns review-checklist answers into finished bullets. The candidate
+    picks the closest drafted bullet (or none) and talks loosely in a notes
+    box -- "more like 30 a month, mostly X and Telegram, drop the partners
+    part" -- instead of filling anything in exactly. Each answer dict carries
+    requirement, role_key, employer, title, draft (the picked option, may
+    hold [placeholders], or ""), draft_is_real (True when the draft is the
+    candidate's own existing bullet), notes, and index.
+
+    The notes are the truth and override the draft. Numbers may come only
+    from the notes, or from a draft that is the candidate's real bullet --
+    checked in code, not just asked for: an output with any other number, or
+    a leftover [placeholder], gets one stricter retry and is then dropped and
+    reported rather than shipped. Returns (bullets, failed requirement texts),
+    bullets as [{role_key, requirement, bullet, index}]."""
+    if not answers:
+        return [], []
+
+    def _block(i: int, a: dict) -> str:
+        if a.get("draft"):
+            kind = ("REAL: the candidate's own existing bullet, its facts are true"
+                    if a.get("draft_is_real") else "a suggestion the candidate picked as closest")
+            draft = f"Starting draft ({kind}): {a['draft']}"
+        else:
+            draft = "Starting draft: none, build from the notes alone"
+        return (f"ITEM {i}\n"
+                f"Employer: {a['employer']} ({a['title']})\n"
+                f"Posting item it answers: {a['requirement']}\n"
+                f"{draft}\n"
+                f"Candidate's notes: {a.get('notes') or '(none)'}")
+
+    def _prompt(extra: str = "") -> str:
+        return f"""Write ONE finished resume bullet for each item below, from what the candidate told you.
+Return ONLY JSON.
+
+{NO_EM_DASH_RULE}
+
+{JARGON_TRANSLATION_RULE}
+
+The CANDIDATE'S NOTES are informal, as if they were talking to you: corrections, real numbers,
+extra detail, things to drop. Their notes are the truth and override the starting draft.
+
+RULES:
+- Start from the draft when there is one and change it to match the notes. Keep a draft detail
+  only if the notes don't contradict it, and drop anything the notes say to drop.
+- Fill each [placeholder] only with a number or detail the candidate actually gave in the notes.
+  If they gave none for it, rewrite that part without a number and state the result in words.
+  Never leave a [placeholder] in the output, and never invent or estimate a number.
+- Numbers may come ONLY from the notes, or from a draft marked REAL. Never from the posting item.
+- With no draft, build the bullet from the notes alone.
+- Write polished resume language, not the candidate's casual phrasing.
+- FORMAT: "Short Label: description." A 2-5 word label, then one or two sentences under 45 words,
+  Problem -> Action -> Result when the material supports it, past tense, no first person.{extra}
+
+{chr(10).join(_block(i, a) for i, a in enumerate(answers))}
 
 Return JSON shaped exactly like:
 {{"bullets": [{{"index": 0, "bullet": "Label: ..."}}]}}
-One entry per answer, using the same index numbers.
+One entry per item, using the same index numbers.
 
-POSTING CONTEXT (for choosing the label and plain-language wording only, never a source of facts):
+POSTING CONTEXT (for the label and plain-language wording only, never a source of facts):
 {job_fields.get('role_title')} at {job_fields.get('company')}
 """
 
@@ -711,34 +846,39 @@ POSTING CONTEXT (for choosing the label and plain-language wording only, never a
                 for b in (res.get("bullets", []) if isinstance(res, dict) else [])
                 if isinstance(b, dict)}
 
-    def _bad_numbers(i: int, bullet: str) -> set[str]:
+    def _problems(i: int, bullet: str) -> list[str]:
         a = answers[i]
-        allowed = _numbers_in(" ".join(filter(None, (a.get("problem"), a.get("action"), a.get("result")))))
-        return _numbers_in(bullet) - allowed
+        allowed = _numbers_in(a.get("notes") or "")
+        if a.get("draft_is_real"):
+            allowed |= _numbers_in(a.get("draft") or "")
+        problems = []
+        if not bullet or ":" not in bullet:
+            problems.append("missing bullet")
+        if PLACEHOLDER_RE.search(bullet):
+            problems.append("left a [placeholder]")
+        bad = _numbers_in(bullet) - allowed
+        if bad:
+            problems.append("used numbers the candidate never gave: " + ", ".join(sorted(bad)))
+        return problems
 
     drafted = _run()
-    offending = {i: _bad_numbers(i, drafted.get(i, "")) for i in range(len(answers))}
-    if any(offending.values()):
-        listed = ", ".join(sorted({n for s in offending.values() for n in s}))
-        drafted_retry = _run(
-            f"\nA previous attempt used numbers the candidate never wrote ({listed}). "
-            "Do not use any number that is not literally in that candidate's answer."
-        )
-        for i, bad in offending.items():
-            if bad:
-                drafted[i] = drafted_retry.get(i, "")
+    issues = {i: _problems(i, drafted.get(i, "")) for i in range(len(answers))}
+    if any(issues.values()):
+        listed = "; ".join(f"item {i}: {', '.join(p)}" for i, p in issues.items() if p)
+        retry = _run(f"\nA previous attempt broke the rules ({listed}). Fix exactly that.")
+        for i, p in issues.items():
+            if p:
+                drafted[i] = retry.get(i, "")
 
-    out = []
+    out, failed = [], []
     for i, a in enumerate(answers):
         bullet = drafted.get(i, "")
-        if not bullet or ":" not in bullet or _bad_numbers(i, bullet):
-            label = bullet.split(":", 1)[0].strip() if ":" in bullet else ""
-            if not label or len(label) > 60 or _numbers_in(label):
-                label = "Confirmed Experience"
-            bullet = _candidate_words_bullet(label, a)
-        if bullet:
-            out.append({"role_key": a["role_key"], "requirement": a["requirement"], "bullet": bullet})
-    return out
+        if _problems(i, bullet):
+            failed.append(a["requirement"])
+            continue
+        out.append({"role_key": a["role_key"], "requirement": a["requirement"], "bullet": bullet,
+                    "index": a.get("index")})
+    return out, failed
 
 
 # section -> what kind of content that section's current_content holds

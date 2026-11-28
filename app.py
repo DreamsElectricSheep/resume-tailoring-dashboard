@@ -29,6 +29,7 @@ import json
 import os
 import re
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -47,7 +48,8 @@ from job_fetcher import fetch_job_posting
 from web_research import research_team, RESEARCH_NOT_INCLUDED
 from gemini_client import (
     extract_job_posting, score_fit, draft_resume_content, apply_resume_edit,
-    draft_recruiter_outreach, map_requirement_coverage, format_confirmed_bullets,
+    draft_recruiter_outreach, map_requirement_coverage, compose_checklist_bullets,
+    suggest_bullet_options, PLACEHOLDER_RE,
 )
 from pdf_builder import build_resume_pdf
 from recruiter_lookup import linkedin_search_links, hunter_company_contacts, hunter_find_email
@@ -148,6 +150,46 @@ def _draft_state_to_text(state: dict) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+# "Short Label: description" -- a checklist bullet already in house format is
+# used exactly as the candidate left it; anything else goes through the
+# Problem -> Action -> Result formatter.
+LABELED_BULLET_RE = re.compile(r"^[A-Z][^:\n]{1,60}:\s+\S")
+
+META_BY_ROLE = {m["role_key"]: m for m in EMPLOYMENT_META}
+
+
+def _checklist_with_drafts(master_resume: str, job_fields: dict, master_skills: list) -> tuple:
+    """Coverage map for the review checklist, plus drafted bullet options for
+    every item the resume doesn't cover yet, so they're on the page the
+    moment the candidate ticks "Yes". Never raises: the checklist is optional
+    (the fit score still shows without it), and if only the drafting fails,
+    the page fetches drafts on demand instead."""
+    try:
+        coverage = map_requirement_coverage(master_resume, job_fields, ROLE_KEYS)
+    except Exception as e:
+        return [], str(e)
+    for c in coverage:
+        c["options"] = []
+    todo = [c for c in coverage if c.get("checkable") and not c.get("covered")]
+    if todo:
+        try:
+            drafts = suggest_bullet_options(master_resume, job_fields, [
+                {"text": c["text"], "role_key": c.get("likely_role") or ROLE_KEYS[0],
+                 "employer": META_BY_ROLE[c.get("likely_role") or ROLE_KEYS[0]]["employer"],
+                 "title": META_BY_ROLE[c.get("likely_role") or ROLE_KEYS[0]]["title"]}
+                for c in todo
+            ], master_skills)
+            for c, options in zip(todo, drafts):
+                c["options"] = options
+        except Exception:
+            pass
+    return coverage, ""
+
+
 def _group_gaps_by_section(gaps: list) -> dict:
     """fit_score.gaps is now a list of {"text", "section"} objects (see
     score_fit's prompt) instead of bare strings -- group them by section so
@@ -213,27 +255,25 @@ def analyze():
         team = job_fields.get("team")
         role_title = job_fields.get("role_title") or "Unknown Role"
 
-        # 2. Team/company research (Gemini + Google Search grounding). Shown on
-        # the review page only -- see web_research.py's docstring for why the
-        # scoring and drafting prompts get RESEARCH_NOT_INCLUDED instead.
-        research = research_team(company, team)
         brief = RESEARCH_NOT_INCLUDED
-
-        # 3. Fit score + honest gaps ONLY -- no resume drafting yet. This is the
-        # token-saving split: the expensive drafting call only fires if the user
-        # reviews this and clicks "Generate Document".
         master_resume = load_master_resume()
-        result = score_fit(master_resume, job_fields, get_master_skills(), ROLE_KEYS, brief)
-        fit = result["fit_score"]
+        master_skills = get_master_skills()
 
-        # 4. Responsibilities checklist: which posting items the master resume
-        # already shows, and a question for each one it doesn't. Optional --
-        # a failure here shouldn't cost the candidate the fit score above.
-        coverage, coverage_error = [], ""
-        try:
-            coverage = map_requirement_coverage(master_resume, job_fields, ROLE_KEYS)
-        except Exception as e:
-            coverage_error = str(e)
+        # Steps 2-4 are independent network calls, so they run at the same
+        # time instead of one after another:
+        # 2. Team/company research (Gemini + Google Search grounding), shown on
+        #    the review page only -- see web_research.py's docstring for why the
+        #    scoring and drafting prompts get RESEARCH_NOT_INCLUDED instead.
+        # 3. Fit score + honest gaps ONLY -- no resume drafting yet. The
+        #    expensive drafting call only fires on "Generate Document".
+        # 4. Responsibilities checklist with drafted bullet options.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            research_future = pool.submit(research_team, company, team)
+            fit_future = pool.submit(score_fit, master_resume, job_fields, master_skills, ROLE_KEYS, brief)
+            checklist_future = pool.submit(_checklist_with_drafts, master_resume, job_fields, master_skills)
+            research = research_future.result()
+            fit = fit_future.result()["fit_score"]
+            coverage, coverage_error = checklist_future.result()
 
         carry_state = json.dumps({
             "job_fields": job_fields,
@@ -304,33 +344,85 @@ def generate():
             instruction_parts.append(general_instructions)
         user_instructions = "\n".join(instruction_parts)
 
-        # Responsibilities checklist answers: every posting item the candidate
-        # ticked "yes, I've done this" on the review page becomes a Problem ->
-        # Action -> Result bullet under the role they picked.
+        # Responsibilities checklist: every item the candidate ticked on the
+        # review page ("Yes, I've done this", or "Edit or clarify" on a covered
+        # one) carries the draft they picked as closest (or none) plus loose
+        # notes in their own words. compose_checklist_bullets() turns those into
+        # finished bullets, the notes overriding the draft. Two shortcuts skip
+        # it: a picked suggestion with no notes and nothing left to fill in is
+        # used as is, and their unchanged current wording with no notes is the
+        # existing bullet itself -- used, but never re-saved as a new fact.
         coverage = carried.get("coverage", [])
-        meta_by_role = {m["role_key"]: m for m in EMPLOYMENT_META}
-        answers = []
+        pool_by_role = get_master_bullets_by_employer()
+        ready, answers, replace_requests, already_known = [], [], {}, set()
         for i, item in enumerate(coverage):
             if not request.form.get(f"cov_{i}_yes"):
                 continue
             role_key = request.form.get(f"cov_{i}_role", "")
-            action = request.form.get(f"cov_{i}_action", "").strip()
-            result_text = request.form.get(f"cov_{i}_result", "").strip()
-            if role_key not in meta_by_role or not (action or result_text):
+            if role_key not in META_BY_ROLE:
                 continue
-            answers.append({
-                "requirement": item.get("text", ""),
-                "role_key": role_key,
-                "employer": meta_by_role[role_key]["employer"],
-                "title": meta_by_role[role_key]["title"],
-                "problem": request.form.get(f"cov_{i}_problem", "").strip(),
-                "action": action,
-                "result": result_text,
-            })
-        confirmed = format_confirmed_bullets(answers, job_fields) if answers else []
+            meta = META_BY_ROLE[role_key]
+            requirement = item.get("text", "")
+            draft = " ".join(request.form.get(f"cov_{i}_draft", "").split())
+            notes = request.form.get(f"cov_{i}_notes", "").strip()
+            if not (draft or notes):
+                # A review page rendered before the drafts existed posts
+                # problem / what I did / result fields instead.
+                parts = [(label, request.form.get(f"cov_{i}_{field}", "").strip())
+                         for label, field in (("The problem", "problem"), ("What I did", "action"),
+                                              ("The result", "result"))]
+                notes = " ".join(f"{label}: {text}." for label, text in parts if text)
+                if not notes:
+                    continue
+
+            quote = item.get("evidence_quote") or ""
+            draft_is_real = (bool(quote) and role_key == item.get("evidence_role")
+                             and _norm(draft) == _norm(quote))
+            labeled_original = None
+            if draft_is_real and not notes:
+                already_known.add(i)
+                labeled_original = next((b for b in pool_by_role.get(role_key, [])
+                                         if ": " in b and _norm(b.split(": ", 1)[1]) == _norm(quote)), None)
+            if labeled_original:
+                ready.append({"index": i, "role_key": role_key, "requirement": requirement,
+                              "bullet": labeled_original})
+            elif (draft and not notes and not draft_is_real
+                  and not PLACEHOLDER_RE.search(draft) and LABELED_BULLET_RE.match(draft)):
+                ready.append({"index": i, "role_key": role_key, "requirement": requirement, "bullet": draft})
+            else:
+                answers.append({"index": i, "requirement": requirement, "role_key": role_key,
+                                "employer": meta["employer"], "title": meta["title"],
+                                "draft": draft, "draft_is_real": draft_is_real, "notes": notes})
+            if request.form.get(f"cov_{i}_replace") and quote:
+                replace_requests[i] = item
+
+        composed, compose_failed = compose_checklist_bullets(answers, job_fields) if answers else ([], [])
+        confirmed = ready + composed
         confirmed_by_role = {}
         for c in confirmed:
             confirmed_by_role.setdefault(c["role_key"], []).append(c["bullet"])
+
+        # "Replace the old wording everywhere" on a clarified item: retire the
+        # original (its docx line and any matching bullet in the pool) BEFORE
+        # loading the master resume, so this draft doesn't see it either. Only
+        # when the new wording actually differs -- retiring identical text
+        # would also suppress the replacement.
+        retired_saved = []
+        if replace_requests:
+            final_by_index = {c.get("index"): c["bullet"] for c in confirmed}
+            retire = []
+            for i, item in replace_requests.items():
+                quote, orig_role = item["evidence_quote"], item.get("evidence_role")
+                new = final_by_index.get(i, "")
+                new_desc = new.split(": ", 1)[1] if ": " in new else new
+                if not new or _norm(new_desc) == _norm(quote) or _norm(new) == _norm(quote):
+                    continue
+                matches = [b for b in pool_by_role.get(orig_role, [])
+                           if _norm(b) == _norm(quote)
+                           or (": " in b and _norm(b.split(": ", 1)[1]) == _norm(quote))]
+                for text in [quote] + matches:
+                    retire.append({"category": "retired_bullet", "employer": orig_role, "text": text})
+            retired_saved = save_learned_facts(retire, company, role_title)
 
         master_resume = load_master_resume()  # already includes any previously-learned facts
         style_examples = load_style_references()
@@ -349,20 +441,28 @@ def generate():
         # Checklist answers are candidate-supplied facts too: save them so the
         # next posting's checklist already counts them as covered.
         learned_facts_saved += save_learned_facts(
-            [{"category": "bullet", "employer": c["role_key"], "text": c["bullet"]} for c in confirmed],
+            [{"category": "bullet", "employer": c["role_key"], "text": c["bullet"]}
+             for c in confirmed if c.get("index") not in already_known],
             company, role_title,
-        )
+        ) + retired_saved
 
         # Code backstop for the prompt's "include confirmed bullets verbatim"
         # rule: a confirmed bullet the model dropped or reworded past
         # recognition goes back in at the top of its role.
-        def _norm(s: str) -> str:
-            return re.sub(r"[^a-z0-9]", "", s.lower())[:60]
         drafted_bullets = tailored.setdefault("experience_bullets", {})
         for role_key, wanted in confirmed_by_role.items():
             current = drafted_bullets.get(role_key) or []
-            present = {_norm(b) for b in current}
-            drafted_bullets[role_key] = [b for b in wanted if _norm(b) not in present] + current
+            present = {_norm(b)[:60] for b in current}
+            drafted_bullets[role_key] = [b for b in wanted if _norm(b)[:60] not in present] + current
+
+        # Tell the candidate, on the edit page, about any checklist answer that
+        # couldn't become a bullet without a number they never gave.
+        if compose_failed:
+            tailored["instruction_notes"] = " ".join(filter(None, [
+                tailored.get("instruction_notes", ""),
+                "Checklist answers I couldn't turn into a bullet without guessing a number, so add them "
+                "here by hand or mention the number in your notes next time: " + "; ".join(compose_failed) + ".",
+            ]))
 
         # Safety net for the completeness rule: pad any employer below the
         # 4-bullet floor using its real fallback bullets. Critically, the
@@ -617,6 +717,32 @@ def edit_section():
         return {"updated_content": result.get("updated_content", current_content),
                 "note": result.get("note", ""),
                 "retired_count": retired_count}
+    except Exception as e:
+        return {"error": str(e)}, 500
+
+
+@app.route("/suggest_options", methods=["POST"])
+def suggest_options():
+    """Backs the review checklist's drafted bullets on demand: when the
+    candidate ticks a covered item to clarify it, switches an item's role, or
+    asks for more suggestions. source_bullet is their real current wording
+    when clarifying (its numbers may be kept; any new number becomes a
+    [placeholder]). Read-only: nothing is saved until Generate Document."""
+    try:
+        role_key = request.form.get("role_key", "")
+        meta = META_BY_ROLE.get(role_key)
+        requirement = request.form.get("requirement", "").strip()
+        if not meta or not requirement:
+            return {"error": "Missing the role or the posting item."}, 400
+        job_fields = json.loads(request.form.get("job_fields_json", "{}"))
+        avoid = [a for a in json.loads(request.form.get("avoid", "[]")) if isinstance(a, str)][:12]
+        options = suggest_bullet_options(
+            load_master_resume(), job_fields,
+            [{"text": requirement, "role_key": role_key, "employer": meta["employer"],
+              "title": meta["title"], "source_bullet": request.form.get("source_bullet", "").strip()}],
+            get_master_skills(), avoid=avoid,
+        )
+        return {"options": options[0] if options else []}
     except Exception as e:
         return {"error": str(e)}, 500
 
