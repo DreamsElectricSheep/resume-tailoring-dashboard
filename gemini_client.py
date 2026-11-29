@@ -311,6 +311,55 @@ Return ONLY JSON with this shape:
     return _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.0))
 
 
+def _str_list(value) -> list[str]:
+    """A list-of-strings field as a list of non-empty strings, whatever came back."""
+    if isinstance(value, str):
+        value = [value]
+    return [v for v in value if isinstance(v, str) and v.strip()] if isinstance(value, list) else []
+
+
+def _draft_shape(result) -> dict:
+    """JSON mode guarantees valid JSON, not the shape the prompt asks for, and
+    app.py's /generate reads every field below without checking. On
+    2026-11-28 a Generate died with "'list' object has no attribute 'get'"
+    and lost the candidate's typed checklist answers, which are only saved
+    once the draft comes back. The shapes that raise that, coerced here: the
+    whole object wrapped in a one-item list, experience_bullets as a list of
+    {role_key, bullets} entries, a new fact that isn't an object, and a bare
+    string where a list belongs. Anything still unusable raises a plain
+    error instead of an AttributeError deep in app.py."""
+    if isinstance(result, list) and len(result) == 1:
+        result = result[0]
+    if not isinstance(result, dict):
+        raise RuntimeError(f"Gemini returned a {type(result).__name__} instead of the draft object. "
+                           f"Nothing was drafted; try Generate again.")
+
+    bullets = result.get("experience_bullets")
+    if isinstance(bullets, list):
+        by_role = {}
+        for entry in bullets:
+            if not isinstance(entry, dict):
+                continue
+            role = next((entry[k] for k in ("role_key", "employer", "role") if isinstance(entry.get(k), str)), None)
+            if role and "bullets" in entry:
+                by_role.setdefault(role, []).extend(_str_list(entry["bullets"]))
+            else:
+                for k, v in entry.items():
+                    by_role.setdefault(k, []).extend(_str_list(v))
+        bullets = by_role
+    result["experience_bullets"] = {k: _str_list(v) for k, v in bullets.items()} if isinstance(bullets, dict) else {}
+
+    result["skills_section"] = _str_list(result.get("skills_section"))
+    facts = result.get("new_facts_to_save")
+    if isinstance(facts, dict):
+        facts = [facts]
+    result["new_facts_to_save"] = [f for f in facts if isinstance(f, dict)] if isinstance(facts, list) else []
+    for key in ("tailored_summary", "instruction_notes"):
+        if not isinstance(result.get(key), str):
+            result[key] = " ".join(_str_list(result.get(key)))
+    return result
+
+
 def draft_resume_content(master_resume: str, style_examples: list[str], job_fields: dict,
                           research_brief: str, employer_names: list[str],
                           master_skills: list[str], user_instructions: str = "",
@@ -577,7 +626,176 @@ RESEARCH BRIEF:
 {research_brief}
 ---
 """
-    return _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.4))
+    return _draft_shape(_strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.4)))
+
+
+def screen_resume_draft(job_fields: dict, state: dict, caps: dict, issues: dict,
+                        posting_terms: list[dict], correction: str = "") -> dict:
+    """The judgment half of the recruiter screen: reviews the WHOLE drafted
+    resume the way a master recruiter would, after draft_resume_content()
+    wrote it one employer at a time. resume_screener.py supplies `issues`
+    (what code measured: page count, bullets over each job's cap in `caps`,
+    near-verbatim repeats, broken text, bullets running 3+ lines) and
+    verifies what comes back -- this only cuts, merges, reorders and
+    tightens, and every bullet it returns names the draft bullets it came
+    from, so resume_screener.py can check each one against its own sources.
+    The two-page limit is enforced there in code. Returns tailored_summary,
+    experience_bullets as role_key -> [{"bullet", "from": [1-based draft
+    bullet numbers]}], and "changes", a plain-English list for the edit
+    page."""
+    roles = "\n\n".join(
+        f"ROLE KEY: {job['role_key']}\n"
+        f"({job['title']}, {job['dates']}; keep at most {caps.get(job['role_key'], 4)} bullets)\n"
+        + "\n".join(f"  {n}. {b}" for n, b in enumerate(job["bullets"], 1))
+        for job in state["experience"]
+    )
+    posting = "\n".join(
+        f"- {key.replace('_', ' ')}: " + "; ".join(job_fields.get(key) or [])
+        for key in ("minimum_requirements", "preferred_qualifications", "responsibilities")
+        if job_fields.get(key)
+    ) or "(no requirements extracted)"
+    terms = "\n".join(f"- {t['item']}: {', '.join(t['terms'])}" for t in posting_terms if t.get("terms")) or "(none)"
+
+    found = []
+    if issues.get("pages", 0) > 2:
+        found.append(f"- The resume is {issues['pages']} pages. It must be 2 at most.")
+    for o in issues.get("over_cap", []):
+        found.append(f"- {o['employer']} has {o['count']} bullets; the limit for that job is {o['cap']}.")
+    for d in issues.get("duplicates", []):
+        found.append(f'- These two bullets repeat each other word for word in places: "{d["a"]}" AND "{d["b"]}"')
+    for b in issues.get("broken", []):
+        found.append(f'- Broken text ({b["problem"]}): "{b["text"]}"')
+    for l in issues.get("long", []):
+        found.append(f'- Runs {l["lines"]} lines on the page (2 is the most): "{l["text"]}"')
+    found_block = "\n".join(found) or "(code found nothing; still review it as a recruiter would)"
+
+    prompt = f"""You are a master recruiter: an expert in applicant tracking systems (ATS) and in resume
+writing, who has screened thousands of resumes for roles like this one. A resume drafted for the posting
+below is about to go out. Screen it and return the version you would send.
+
+{NO_EM_DASH_RULE}
+
+{JARGON_TRANSLATION_RULE}
+
+WHAT A STRONG RESUME HERE LOOKS LIKE:
+- Two pages at most. Every line earns its place for THIS posting.
+- No two bullets tell the same story. Bullets that describe the same work, the same metric, or the
+  same activity in different words are duplicates even when the wording differs: merge them into ONE
+  bullet that keeps every distinct fact from both, or keep the stronger one.
+- MATCH THE POSTING: for every responsibility and requirement below that the draft has evidence for,
+  make sure at least one bullet shows it clearly, in the posting's own words wherever they mean the
+  same thing as the draft's, preferably under the most recent job that did it. Consolidate and reword
+  freely to get there. Lead each job with the bullets that answer the posting's biggest asks. An item
+  the draft has no evidence for goes in "unsupported", never into a bullet.
+- Each job stays within the bullet limit shown next to it. Order each job's bullets most relevant to
+  this posting first. When you must cut, keep the bullets a hiring manager values most: measurable
+  results, scope, leadership, and the work this posting asks for. Cut first: a bullet that only claims
+  a soft skill (communication, collaboration, teamwork), since those should show through the other
+  bullets; then vague bullets with no result.
+- Each bullet is "Short Label: description." with a 2-5 word label, an accomplishment (what was done
+  and what it achieved), and no more than about 200 characters, which is two lines on the page.
+- ATS: keep the posting's key terms (below) that the draft already contains, worded as the posting
+  words them, each inside a real accomplishment. Never keyword-stuff: no strings of terms jammed into
+  a sentence, no filler like "executed verbal communication and written communication", no employer
+  slogans or mission-statement phrases (e.g. a list like "people, property, and ideas"), in the
+  summary too.
+- Clean, natural, polished English. Fix broken text by rewording it, never by adding a fact.
+
+HARD RULES:
+- You may ONLY cut, merge, reorder, tighten, and fix wording. Never add a fact, number, tool, skill,
+  employer, title, or claim that isn't already in the draft. Copy every number exactly as written.
+- Every bullet says only what its source bullets say. Keep who, what, and where exactly as the source
+  has them: never swap a partner, subject, or domain for a posting term (if the source says
+  "behavioral analysis units", it stays that, not "public sector agencies"). Use a posting term only
+  where the source already says the same thing.
+- When you shorten or merge, never drop a word a phrase needs to keep its meaning ("domestic and
+  international terrorism", never "domestic and international disciplines"), and keep each number
+  attached to the exact thing it counted.
+- Keep every ROLE, using its role key exactly as given, with at least 2 bullets each.
+- Tighten the summary to 3 sentences at most if it runs long, from facts already in the draft.
+{correction}
+
+PROBLEMS CODE FOUND IN THIS DRAFT (fix every one):
+{found_block}
+
+THE POSTING: {job_fields.get('role_title')} at {job_fields.get('company')}
+{posting}
+
+POSTING KEY TERMS BY ITEM:
+{terms}
+
+THE DRAFT:
+SUMMARY: {state['summary']}
+
+{roles}
+
+Return ONLY JSON with this shape:
+{{
+  "tailored_summary": "the summary as you'd send it",
+  "experience_bullets": {{
+    "<the ROLE KEY line's text exactly, nothing else>": [
+      {{"bullet": "Label: bullet, most relevant first", "from": [<the number(s) of the draft bullet(s) under this role it came from>]}}
+    ]
+  }},
+  "changes": ["one plain sentence per change you made, e.g. 'Merged the two lead-triage bullets under the FBI into one.'"],
+  "unsupported": ["each posting responsibility or requirement the draft has no evidence for, in a few words"]
+}}
+"""
+    raw = _strip_em_dashes(_call_json(prompt, MODEL_QUALITY, temperature=0.2))
+    if isinstance(raw, list) and len(raw) == 1:
+        raw = raw[0]
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"Gemini returned a {type(raw).__name__} instead of the screened resume.")
+    by_role = {}
+    for role, items in (raw.get("experience_bullets") or {}).items() if isinstance(raw.get("experience_bullets"), dict) else []:
+        out = []
+        for it in items if isinstance(items, list) else []:
+            if isinstance(it, str) and it.strip():
+                out.append({"bullet": it.strip(), "from": []})
+            elif isinstance(it, dict) and isinstance(it.get("bullet"), str) and it["bullet"].strip():
+                sources = it.get("from") if isinstance(it.get("from"), list) else []
+                out.append({"bullet": it["bullet"].strip(), "from": [n for n in sources if isinstance(n, int)]})
+        by_role[role] = out
+    summary = raw.get("tailored_summary")
+    return {"tailored_summary": summary if isinstance(summary, str) else "",
+            "experience_bullets": by_role, "changes": _str_list(raw.get("changes")),
+            "unsupported": _str_list(raw.get("unsupported"))}
+
+
+def verify_screened_bullets(items: list[dict]) -> dict:
+    """Fact check for the recruiter screen: does each rewritten bullet say
+    only what its source bullets say? items are {"bullet", "sources"}.
+    Rewording toward the posting's vocabulary is the screen's job and passes;
+    a swapped partner, subject or domain, a number moved to something it
+    didn't count, or a phrase that lost its meaning fails (the first live
+    screen turned "behavioral analysis units" into "public sector agencies",
+    a posting term, and "international terrorism" into "international
+    disciplines"). Returns {index: problem} for the unfaithful ones."""
+    blocks = "\n\n".join(
+        f"ITEM {i}\n" + "\n".join(f"SOURCE: {s}" for s in it["sources"]) + f"\nNEW: {it['bullet']}"
+        for i, it in enumerate(items)
+    )
+    prompt = f"""You are a meticulous fact-checker for resumes. Each item below is a resume bullet rewritten
+from one or more SOURCE bullets of the same job. Decide whether each NEW bullet is faithful to its sources.
+
+UNFAITHFUL if the NEW bullet:
+- claims anything its sources don't support: a different partner, subject, domain, tool, scope,
+  frequency, or outcome
+- attaches a number to something other than what it counted in the source
+- drops a word so a phrase loses or changes its meaning (e.g. "international terrorism" becoming
+  "international disciplines")
+
+FAITHFUL: shorter wording, synonyms, a job posting's vocabulary where it means the same thing as the
+source, facts merged from several sources, facts left out.
+
+{blocks}
+
+Return ONLY JSON: {{"items": [{{"index": 0, "faithful": true, "problem": "empty if faithful, else one sentence naming what changed"}}]}}
+"""
+    res = _call_json(prompt, MODEL_QUALITY, temperature=0.0)
+    return {r["index"]: (r.get("problem") or "it changes what the source says").strip()
+            for r in (res.get("items", []) if isinstance(res, dict) else [])
+            if isinstance(r, dict) and isinstance(r.get("index"), int) and r.get("faithful") is False}
 
 
 def _norm_text(text: str) -> str:

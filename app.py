@@ -52,6 +52,7 @@ from gemini_client import (
     suggest_bullet_options, PLACEHOLDER_RE,
 )
 from pdf_builder import build_resume_pdf
+from resume_screener import screen_resume, final_check
 from recruiter_lookup import linkedin_search_links, hunter_company_contacts, hunter_find_email
 
 app = Flask(__name__)
@@ -191,6 +192,39 @@ def _checklist_with_drafts(master_resume: str, job_fields: dict, master_skills: 
     return coverage, ""
 
 
+def _typed_entries(form) -> list[dict]:
+    """Everything the candidate typed on the review page, for /generate's error
+    page. A failed Generate saves none of it (checklist answers and new facts
+    are only saved once the draft comes back), and the browser's Back button
+    can't be counted on to bring it back, since the review page is itself a
+    POST result."""
+    try:
+        coverage = json.loads(form.get("carry_state", "{}")).get("coverage") or []
+    except (ValueError, AttributeError):
+        coverage = []
+    entries = []
+    for field, label in (("notes_gaps", "Note on the fit score and gaps"),
+                         ("notes_brief", "Note on the team research"),
+                         ("notes_fields", "Note on the job posting fields"),
+                         ("user_instructions", "General instructions")):
+        text = form.get(field, "").strip()
+        if text:
+            entries.append({"label": label, "text": text})
+    for i, item in enumerate(coverage):
+        if not form.get(f"cov_{i}_yes"):
+            continue
+        parts = [(name, form.get(f"cov_{i}_{field}", "").strip())
+                 for field, name in (("draft", "Picked draft"), ("notes", "Your notes"),
+                                     ("problem", "The problem"), ("action", "What I did"),
+                                     ("result", "The result"))]
+        text = "\n".join(f"{name}: {value}" for name, value in parts if value)
+        if text:
+            requirement = item.get("text", "") if isinstance(item, dict) else ""
+            entries.append({"label": f"Checklist: {requirement}" if requirement else f"Checklist item {i + 1}",
+                            "text": text})
+    return entries
+
+
 def _group_gaps_by_section(gaps: list) -> dict:
     """fit_score.gaps is now a list of {"text", "section"} objects (see
     score_fit's prompt) instead of bare strings -- group them by section so
@@ -321,8 +355,14 @@ def generate():
         carried = json.loads(request.form.get("carry_state", "{}"))
         job_fields = carried["job_fields"]
         brief = carried["research_brief"]
-        initial_fit = carried.get("fit", {})
-        gaps = initial_fit.get("gaps", [])
+        initial_fit = carried.get("fit") or {}
+        # score_fit()'s reply is carried here unchecked from /analyze, so a
+        # wrong-shaped one only surfaces now -- see _draft_shape() in gemini_client.py.
+        if isinstance(initial_fit, list) and len(initial_fit) == 1:
+            initial_fit = initial_fit[0]
+        if not isinstance(initial_fit, dict):
+            initial_fit = {}
+        gaps = initial_fit.get("gaps") or []
         company = job_fields.get("company") or "Unknown Company"
         role_title = job_fields.get("role_title") or "Unknown Role"
 
@@ -521,14 +561,25 @@ def generate():
             if f["category"] in ("certification", "education") and f["text"] not in education:
                 education.append(f["text"])
 
+        # The whole draft, screened as a recruiter would before anyone sees
+        # it: repeats merged, bullets per job capped, two pages, the
+        # posting's terms kept. See resume_screener.py.
+        screened, screen_report = screen_resume(
+            {"contact": CONTACT, "summary": tailored.get("tailored_summary", ""), "experience": experience,
+             "skills": skills, "education": education, "interests_title": INTERESTS_SECTION_TITLE,
+             "interests": INTERESTS},
+            job_fields, posting_terms, EMPLOYMENT_META,
+        )
+
         return render_template(
             "edit.html",
             company=company,
             team=job_fields.get("team"),
             role_title=role_title,
             contact=CONTACT,
-            summary=tailored.get("tailored_summary", ""),
-            experience=experience,
+            summary=screened["summary"],
+            experience=screened["experience"],
+            screen_report=screen_report,
             skills=skills,
             education=education,
             interests_title=INTERESTS_SECTION_TITLE,
@@ -545,10 +596,14 @@ def generate():
         )
 
     except Exception as e:
+        # Also to the service log: the error page was the only record, and it's
+        # gone once the tab is closed.
+        traceback.print_exc()
         return render_template(
             "index.html",
             error=f"Something broke while generating the document: {e}",
             error_detail=traceback.format_exc(),
+            unsaved_entries=_typed_entries(request.form),
         )
 
 
@@ -605,6 +660,7 @@ def generate_pdf():
         resume_filename = _resume_filename()
         resume_path = out_dir / resume_filename
         build_resume_pdf(state, resume_path)
+        pdf_warnings = final_check(state, EMPLOYMENT_META)
 
         return render_template(
             "edit.html",
@@ -622,6 +678,7 @@ def generate_pdf():
             resume_filename=resume_filename,
             out_dir=str(out_dir),
             just_saved=True,
+            pdf_warnings=pdf_warnings,
             learned_facts_saved=learned_facts_saved,
             gaps_by_section=gaps_by_section,
             gaps_json=gaps_json,

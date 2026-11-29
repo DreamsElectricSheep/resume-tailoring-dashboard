@@ -18,6 +18,7 @@ generation outright -- a real, ATS-compliant resume in the wrong font beats
 no resume.
 """
 
+import io
 from pathlib import Path
 
 from reportlab.lib.pagesizes import letter
@@ -83,13 +84,14 @@ def _labeled_bullet_html(text: str) -> str:
     return text
 
 
-def build_resume_pdf(state: dict, output_path: Path):
-    """state is the full editable resume state -- see app.py's EDITABLE_KEYS
-    for the exact shape. Every section renders from this dict; nothing is
-    hardcoded here except the visual style."""
-    _ensure_fonts()
+_MARGINS = {"topMargin": 0.25 * inch, "bottomMargin": 0.25 * inch,
+            "leftMargin": 0.4 * inch, "rightMargin": 0.4 * inch}
+# SimpleDocTemplate's frame pads 6pt on each side inside the margins.
+_FRAME_WIDTH = letter[0] - _MARGINS["leftMargin"] - _MARGINS["rightMargin"] - 12
 
-    styles = {
+
+def _styles() -> dict:
+    return {
         "name": ParagraphStyle("name", fontName="Calibri-Bold", fontSize=15,
                                 alignment=TA_CENTER, spaceAfter=2, textColor=black),
         "contact": ParagraphStyle("contact", fontName="Calibri", fontSize=10,
@@ -110,6 +112,13 @@ def build_resume_pdf(state: dict, output_path: Path):
         "edu": ParagraphStyle("edu", fontName="Calibri", fontSize=9.5,
                                alignment=TA_LEFT, spaceBefore=1.5, leading=12.15),
     }
+
+
+def _story(state: dict) -> list:
+    """The flowables for one resume -- shared by build_resume_pdf() and
+    page_count(), so the page count resume_screener.py enforces is the real
+    layout's, not an estimate."""
+    styles = _styles()
 
     def section_header(text: str):
         return [
@@ -187,14 +196,33 @@ def build_resume_pdf(state: dict, output_path: Path):
     for line in state["interests"]:
         if line.strip():
             story.append(bullet(line))
+    return story
 
+
+def build_resume_pdf(state: dict, output_path: Path):
+    """state is the full editable resume state -- see app.py's EDITABLE_KEYS
+    for the exact shape. Every section renders from this dict; nothing is
+    hardcoded here except the visual style."""
+    _ensure_fonts()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    doc = SimpleDocTemplate(
-        str(output_path),
-        pagesize=letter,
-        topMargin=0.25 * inch, bottomMargin=0.25 * inch,
-        leftMargin=0.4 * inch, rightMargin=0.4 * inch,
-        title=f"{contact['name']} Resume",
-    )
-    doc.build(story)
+    doc = SimpleDocTemplate(str(output_path), pagesize=letter,
+                            title=f"{state['contact']['name']} Resume", **_MARGINS)
+    doc.build(_story(state))
     return output_path
+
+
+def page_count(state: dict) -> int:
+    """Pages build_resume_pdf() would produce for this state, laid out in
+    memory without writing a file."""
+    _ensure_fonts()
+    doc = SimpleDocTemplate(io.BytesIO(), pagesize=letter, **_MARGINS)
+    doc.build(_story(state))
+    return doc.page
+
+
+def bullet_lines(text: str) -> int:
+    """Rendered lines of one bullet at the PDF's real width and font."""
+    _ensure_fonts()
+    p = Paragraph(f"•  {_labeled_bullet_html(text)}", _styles()["bullet"])
+    p.wrap(_FRAME_WIDTH, 10000)
+    return len(p.blPara.lines)

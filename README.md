@@ -21,13 +21,30 @@ everything.
    structured fields, researches the team, and scores fit + honest gaps.
    No resume content is drafted at this stage.
 2. **Generate Document** (`/generate`) - only reached by a deliberate click
-   after reviewing the gaps. Drafts the tailored summary/bullets/skills and
-   hands back the **entire resume** - contact info, every employer's
+   after reviewing the gaps. Drafts the tailored summary/bullets/skills,
+   runs the recruiter screen on the whole draft (see below), and hands back
+   the **entire resume** - contact info, every employer's
    title/dates/bullets, skills, education, interests - as editable fields.
    Nothing is written to disk yet.
 3. **Generate PDF** (`/generate-pdf`) - builds the PDF from whatever is
    currently in the form (edited or not) and saves/overwrites it as
-   `<Name> Resume <year>.pdf`. Re-clickable after further edits.
+   `<Name> Resume <year>.pdf`. Re-clickable after further edits. Warns, without
+   changing anything, if the final version is over two pages, over a job's
+   bullet limit, repeats a bullet, or has broken text.
+
+## Recruiter screen
+
+`resume_screener.py` edits every draft on its own before you see it. A
+screening pass prompted as a master recruiter and ATS expert consolidates
+bullets that tell the same story, matches every responsibility and
+requirement the draft has evidence for in the posting's own words, and cuts
+the least valuable bullets. Code holds the hard limits: two pages measured on
+the real PDF layout, 6 bullets for the current job, 4 for one that ended in
+the last 10 years, 3 for older ones. Every rewritten bullet is checked against
+the draft bullets it came from (numbers in code, meaning by a second Gemini
+call), and one that changed what you did gets a second try, then goes back to
+its drafted wording. The edit page shows what changed, what was cut, and any
+posting ask the resume can't support.
 
 ## Autonomy boundary
 
@@ -100,8 +117,13 @@ gemini_client.score_fit() ── fit score + honest gaps ONLY. Shown on the
         ▼  (only on button click)
 gemini_client.draft_resume_content() ── drafts tailored summary/bullets/
                    skills (fact-constrained to the master resume + style
-                   examples for voice only). Rendered as a fully editable
-                   form - nothing saved to disk yet.
+                   examples for voice only).
+        │
+        ▼
+resume_screener.screen_resume() ── recruiter/ATS screen of the whole draft:
+                   repeats merged, bullets capped per job, two pages, each
+                   rewrite fact-checked against its sources. Rendered as a
+                   fully editable form - nothing saved to disk yet.
         │
         ▼  (only on "Generate PDF" click)
 pdf_builder.py ── renders the (possibly hand-edited) resume to PDF via

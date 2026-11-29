@@ -12,6 +12,15 @@
     .notes-banner { background: #fff8e1; border: 1px solid #f0d878; color: #7a5c00; padding: 10px 16px; border-radius: 6px; margin-bottom: 18px; font-size: 0.88rem; }
     .learned-banner { background: #e8f5e9; border: 1px solid #a5d6a7; color: #1a5e20; padding: 10px 16px; border-radius: 6px; margin-bottom: 18px; font-size: 0.88rem; }
     .learned-banner ul { margin: 6px 0 0 18px; padding: 0; }
+    .notes-banner ul { margin: 6px 0 0 18px; padding: 0; }
+    .screen-stats { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 0.88rem; margin-bottom: 10px; }
+    .screen-stats strong { font-size: 1rem; }
+    .screen-card ul { margin: 4px 0 10px 18px; padding: 0; font-size: 0.86rem; }
+    .screen-card li { margin-bottom: 3px; }
+    .screen-label { font-weight: 600; font-size: 0.86rem; margin-top: 10px; }
+    .screen-reason { color: #888; font-size: 0.78rem; }
+    .screen-warnings { background: #fff8e1; border: 1px solid #f0d878; color: #7a5c00; border-radius: 6px; padding: 8px 12px; font-size: 0.84rem; margin-top: 10px; }
+    .screen-warnings ul { margin: 4px 0 0 18px; }
     label { display: block; font-weight: 600; margin-bottom: 6px; font-size: 0.9rem; }
     .employer-block { margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid #f0f0f0; }
     .employer-block:last-child { border-bottom: none; padding-bottom: 0; margin-bottom: 0; }
@@ -180,6 +189,61 @@
 
   {% if just_saved %}
     <div class="saved-banner">✓ Saved - {{ resume_filename }} has been rebuilt from what's below.</div>
+  {% endif %}
+  {% if pdf_warnings %}
+    <div class="notes-banner">
+      ⚠ Before you send this PDF:
+      <ul>{% for w in pdf_warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+    </div>
+  {% endif %}
+  {% if screen_report %}
+    {% set before = screen_report.before %}{% set after = screen_report.after %}
+    <div class="card screen-card">
+      <h2>Recruiter screen</h2>
+      <div class="screen-stats">
+        <span>Pages <strong>{{ before.pages }} → {{ after.pages }}</strong></span>
+        <span>Bullets <strong>{{ before.bullets }} → {{ after.bullets }}</strong></span>
+        {% if after.terms_total %}<span>Posting terms on the resume <strong>{{ screen_report.terms_covered_before }} → {{ screen_report.terms_covered_after }} of {{ after.terms_total }}</strong></span>{% endif %}
+        <span>Repeated bullets <strong>{{ before.duplicates | length }} → {{ after.duplicates | length }}</strong></span>
+      </div>
+      {% if screen_report.changes %}
+        <div class="screen-label">What the screen changed</div>
+        <ul>{% for c in screen_report.changes %}<li>{{ c }}</li>{% endfor %}</ul>
+      {% endif %}
+      {% if screen_report.cut or screen_report.dropped %}
+        <div class="screen-label">Cut from the draft</div>
+        <ul>
+          {% for d in screen_report.cut %}<li>{{ d.employer }}: {{ d.text }}</li>{% endfor %}
+          {% for d in screen_report.dropped %}<li>{{ d.employer }}: {{ d.text }} <span class="screen-reason">({{ d.reason }})</span></li>{% endfor %}
+        </ul>
+      {% endif %}
+      {% if screen_report.sent_back %}
+        <div class="screen-label">Rewrites the fact check sent back, because they changed what you did</div>
+        <ul>{% for r in screen_report.sent_back %}<li>{{ r.employer }}: "{{ r.text }}" <span class="screen-reason">({{ r.problem }})</span></li>{% endfor %}</ul>
+      {% endif %}
+      {% if screen_report.reverted %}
+        <div class="screen-label">Put back to the drafted wording (the rewrite changed what it said)</div>
+        <ul>{% for r in screen_report.reverted %}<li>{{ r.employer }}: "{{ r.text }}" <span class="screen-reason">({{ r.problem }})</span></li>{% endfor %}</ul>
+      {% endif %}
+      {% if screen_report.unsupported %}
+        <div class="screen-label">Posting asks your resume doesn't show</div>
+        <ul>{% for u in screen_report.unsupported %}<li>{{ u }}</li>{% endfor %}</ul>
+        <div class="hint">Add one only if it's true, with the edit box in the job where you did it.</div>
+      {% endif %}
+      {% if screen_report.warnings %}
+        <div class="screen-warnings"><strong>Still worth a look:</strong>
+          <ul>{% for w in screen_report.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+        </div>
+      {% endif %}
+      <details>
+        <summary>The draft before screening</summary>
+        {% for job in screen_report.draft %}
+          <div class="screen-label">{{ job.employer }} - {{ job.title }}</div>
+          <ul>{% for b in job.bullets %}<li>{{ b }}</li>{% endfor %}</ul>
+        {% endfor %}
+      </details>
+      <div class="hint">To bring a cut bullet back, copy it into that job's box below. Bullets per job: 6 for your current job, 4 for one that ended in the last 10 years, 3 for older.</div>
+    </div>
   {% endif %}
   {% if learned_facts_saved %}
     <div class="learned-banner">

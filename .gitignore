@@ -23,3 +23,6 @@ watchdog_launcher.vbs
 
 # Claude Code session-local config, not part of the app
 .claude/
+
+# /save session notes -- real resume facts and application history; this repo is public
+CLAUDE_MEMORY.md
